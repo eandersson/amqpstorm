@@ -13,6 +13,7 @@ Version 3.2.0
 - Fixed a ``KeyError`` or ``IndexError`` when multiple consumers handle a
   disconnect. If one consumer reopens the same connection, the others
   still receive the original error and leave the new connection open.
+- Python 3.15 is now officially supported.
 
 Version 3.1.5
 -------------
