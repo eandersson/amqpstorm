@@ -1,6 +1,19 @@
 Changelog
 =========
 
+Version 3.2.0
+-------------
+- ``Connection.check_for_errors`` now reports socket and poller failures
+  without waiting for a heartbeat timeout. This also applies to the next
+  publish without publisher confirms (#159).
+- ``Channel.start_consuming`` and ``Channel.build_inbound_messages`` now
+  raise ``AMQPConnectionError`` or ``AMQPChannelError`` when the connection
+  or channel is lost. Callers that relied on a silent return should catch
+  ``AMQPError``. Explicit calls to ``close()`` still end consumption cleanly.
+- Fixed a ``KeyError`` or ``IndexError`` when multiple consumers handle a
+  disconnect. If one consumer reopens the same connection, the others
+  still receive the original error and leave the new connection open.
+
 Version 3.1.5
 -------------
 - ``pamqp`` 5 and 6 are now supported (``pamqp>=4.0.0,<7.0``).

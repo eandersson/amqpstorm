@@ -1,5 +1,6 @@
 import collections
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from unittest import mock
 from pamqp.header import ContentHeader
@@ -17,6 +18,51 @@ from amqpstorm.tests.utility import TestFramework
 
 
 class ChannelBuildMessageTests(TestFramework):
+    def test_connection_loss_during_frame_removal(self):
+        for remaining in (3, 2, 1):
+            with self.subTest(remaining=remaining):
+                connection = FakeConnection()
+                channel = connection.channel(lazy=True)
+                channel.set_state(channel.OPEN)
+
+                class DisconnectingQueue(collections.deque):
+                    def popleft(self):
+                        if len(self) == remaining:
+                            connection.exceptions.append(AMQPConnectionError('socket reset'))
+                            connection._close_remaining_channels()
+                        return super().popleft()
+
+                channel._inbound = DisconnectingQueue([
+                    commands.Basic.Deliver(), ContentHeader(body_size=1), ContentBody(b'x')
+                ])
+                with self.assertRaisesRegex(AMQPConnectionError, 'socket reset'):
+                    next(channel.build_inbound_messages())
+
+    def test_server_closes_channel_between_delivery_and_header(self):
+        channel = Channel(1, FakeConnection(), 360)
+        channel.set_state(channel.OPEN)
+
+        class ClosingQueue(collections.deque):
+            def popleft(self):
+                frame = super().popleft()
+                channel.on_frame(commands.Channel.Close(reply_code=406, reply_text='closed by broker'))
+                return frame
+
+        channel._inbound = ClosingQueue([commands.Basic.Deliver(), ContentHeader(body_size=0)])
+        with self.assertRaisesRegex(AMQPChannelError, 'closed by broker'):
+            next(channel.build_inbound_messages())
+
+    def test_custom_message_index_error_propagates(self):
+        class BrokenMessage(Message):
+            def __init__(self, **kwargs):
+                raise IndexError('custom message error')
+
+        channel = Channel(1, FakeConnection(), 360)
+        channel.set_state(channel.OPEN)
+        channel._inbound.extend([commands.Basic.Deliver(), ContentHeader(body_size=0)])
+        with self.assertRaisesRegex(IndexError, 'custom message error'):
+            next(channel.build_inbound_messages(break_on_empty=True, message_impl=BrokenMessage))
+
     def test_channel_build_message(self):
         channel = Channel(0, mock.Mock(name='Connection'), 360)
 
@@ -671,6 +717,139 @@ class ChannelProcessDataEventTests(TestFramework):
 
 
 class ChannelStartConsumingTests(TestFramework):
+    def _consumer(self, connection):
+        channel = connection.channel(lazy=True)
+        channel.set_state(channel.OPEN)
+        channel.add_consumer_tag('test')
+        channel._consumer_callbacks['test'] = mock.Mock()
+        return channel
+
+    def test_start_consuming_raises_on_server_close(self):
+        connection = FakeConnection()
+        channels = [self._consumer(connection) for _ in range(2)]
+        connection._channel0.on_frame(commands.Connection.Close(
+            reply_code=320, reply_text='broker shutdown'
+        ))
+
+        for channel in channels:
+            with self.assertRaisesRegex(AMQPConnectionError, 'broker shutdown') as error:
+                channel.start_consuming()
+            self.assertEqual(error.exception.error_code, 320)
+            self.assertFalse(channel._user_initiated_close())
+
+    def test_start_consuming_raises_when_server_closes_channel(self):
+        connection = FakeConnection()
+        channel = self._consumer(connection)
+
+        def close_channel(_):
+            channel.on_frame(commands.Channel.Close(
+                reply_code=406, reply_text='precondition failed'
+            ))
+
+        with mock.patch('amqpstorm.channel.time.sleep', close_channel):
+            with self.assertRaisesRegex(AMQPChannelError, 'precondition failed') as error:
+                channel.start_consuming()
+
+        self.assertEqual(error.exception.error_code, 406)
+        self.assertTrue(channel.is_closed)
+        self.assertTrue(connection.is_open)
+
+    def test_start_consuming_returns_on_user_close(self):
+        connection = FakeConnection()
+        channel = self._consumer(connection)
+        with mock.patch('amqpstorm.channel.time.sleep',
+                        side_effect=lambda _: connection.close()):
+            channel.start_consuming()
+
+        self.assertTrue(channel.is_closed)
+        self.assertFalse(connection.exceptions)
+
+    def _reopenable_connection(self):
+        connection = FakeConnection()
+        connection._io = mock.Mock(socket=None)
+        connection._io.start_inbound.side_effect = lambda: connection.set_state(connection.OPEN)
+        connection.heartbeat = mock.Mock()
+        return connection
+
+    def test_old_consumers_raise_after_another_consumer_reopens_connection(self):
+        connection = self._reopenable_connection()
+        first = self._consumer(connection)
+        second = self._consumer(connection)
+        third = self._consumer(connection)
+
+        def lose_connection(_):
+            connection.exceptions.append(AMQPConnectionError('socket reset'))
+            with self.assertRaisesRegex(AMQPConnectionError, 'socket reset'):
+                first.start_consuming()
+            connection.open()
+
+        with mock.patch('amqpstorm.channel.time.sleep', side_effect=lose_connection):
+            self.assertRaisesRegex(AMQPConnectionError, 'socket reset',
+                                   next, second.build_inbound_messages())
+
+        self.assertRaisesRegex(AMQPConnectionError, 'socket reset', third.start_consuming)
+        self.assertTrue(connection.is_open)
+        self.assertFalse(connection.exceptions)
+        connection._io.close.assert_called_once()
+
+    def test_pending_error_check_cannot_close_reopened_connection(self):
+        connection = self._reopenable_connection()
+        first = self._consumer(connection)
+        second = self._consumer(connection)
+        connection.exceptions.append(AMQPConnectionError('socket reset'))
+        waiting = threading.Event()
+        lock = connection.lock
+
+        def acquire():
+            waiting.set()
+            return lock.acquire()
+
+        connection.lock = mock.MagicMock()
+        connection.lock.__enter__.side_effect = acquire
+        connection.lock.__exit__.side_effect = lock.__exit__
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with lock:
+                pending = pool.submit(second.start_consuming)
+                self.assertTrue(waiting.wait(timeout=5))
+                self.assertRaisesRegex(AMQPConnectionError, 'socket reset',
+                                       first.start_consuming)
+                connection.open()
+                current = self._consumer(connection)
+            self.assertRaisesRegex(AMQPConnectionError, 'socket reset',
+                                   pending.result, timeout=5)
+
+        self.assertTrue(connection.is_open)
+        self.assertTrue(current.is_open)
+        connection._io.close.assert_called_once()
+
+    def test_concurrent_consumers_raise_on_connection_loss(self):
+        connection = FakeConnection()
+        connection._io.close = mock.Mock(wraps=connection._io.close)
+        channels = [self._consumer(connection) for _ in range(2)]
+
+        def lose_connection():
+            connection.exceptions.append(AMQPConnectionError('socket reset'))
+
+        barrier = threading.Barrier(len(channels), action=lose_connection, timeout=5)
+
+        def wait_for_consumers(**kwargs):
+            barrier.wait()
+
+        with ThreadPoolExecutor(max_workers=len(channels)) as pool:
+            for channel in channels:
+                channel._build_message = wait_for_consumers
+            consumers = [pool.submit(channel.start_consuming) for channel in channels]
+            for consumer in consumers:
+                self.assertRaisesRegex(AMQPConnectionError, 'socket reset',
+                                       consumer.result, timeout=5)
+
+        connection._io.close.assert_called_once()
+        self.assertFalse(connection.channels)
+        for channel in channels:
+            self.assertTrue(channel.is_closed)
+            self.assertFalse(channel.consumer_tags)
+            self.assertFalse(channel._user_initiated_close())
+
     def test_channel_start_consuming(self):
         self.msg = None
         consumer_tag = 'travis-ci'

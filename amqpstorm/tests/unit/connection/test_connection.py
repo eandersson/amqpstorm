@@ -104,6 +104,13 @@ class ConnectionTests(TestFramework):
 
         self.assertRaises(AMQPConnectionError, connection.channel)
 
+    def test_connection_rejects_new_channel_while_closing(self):
+        connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
+        connection.set_state(connection.CLOSING)
+
+        self.assertRaises(AMQPConnectionError, connection.channel, lazy=True)
+        self.assertFalse(connection.channels)
+
     def test_connection_basic_read_buffer(self):
         connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
         cancel_ok_frame = spec_basic.CancelOk(consumer_tag='').marshal()
@@ -314,6 +321,49 @@ class ConnectionTests(TestFramework):
         connection.open()
 
         self.assertTrue(connection.is_open)
+
+    def test_connection_reports_io_errors_across_reopen(self):
+        connection = Connection('127.0.0.1', 'guest', 'guest', heartbeat=0,
+                                lazy=True)
+        io = connection._io
+        sock = mock.Mock(spec=socket.socket)
+        sock.send.side_effect = len
+        io._find_address_and_connect = mock.Mock(return_value=sock)
+        io.start_inbound = lambda: connection.set_state(connection.OPEN)
+
+        connection.open()
+        channel = connection.channel(lazy=True)
+        channel.set_state(channel.OPEN)
+        sock.recv.side_effect = ConnectionResetError('connection reset by peer')
+        io._receive()
+
+        self.assertRaisesRegex(AMQPConnectionError, 'connection reset by peer',
+                               channel.basic.publish, b'message', 'queue')
+        self.assertTrue(connection.is_closed)
+
+        connection.open()
+        self.assertFalse(connection.exceptions)
+        with mock.patch('select.select', side_effect=OSError('poll failed')):
+            self.assertFalse(io.poller.is_ready)
+        self.assertRaisesRegex(AMQPConnectionError, 'poll failed',
+                               connection.check_for_errors)
+
+    def test_connection_close_ok_stops_inbound_before_eof(self):
+        connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
+        connection.set_state(connection.CLOSING)
+        io = connection._io
+        io._running.set()
+        io.poller = mock.Mock(is_ready=True)
+        io.socket = mock.Mock(spec=socket.socket)
+        io.socket.recv.side_effect = [
+            pamqp_frame.marshal(commands.Connection.CloseOk(), 0), b''
+        ]
+
+        io._process_incoming_data()
+
+        self.assertTrue(connection.is_closed)
+        self.assertFalse(connection.exceptions)
+        io.socket.recv.assert_called_once()
 
     def test_connection_close(self):
         connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
@@ -636,29 +686,23 @@ class ConnectionTests(TestFramework):
             'reached the maximum number of channels %d' % MAX_CHANNELS,
             connection.channel, lazy=True)
 
-    def test_connection_cleanup_one_channel(self):
+    def test_connection_close_during_channel_cleanup(self):
         connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
-        connection._channels[1] = Channel(1, connection, 0.1)
+        connection.set_state(connection.OPEN)
+        first = connection.channel(lazy=True)
+        first.set_state(first.OPEN)
+        second = connection.channel(lazy=True)
+        second.set_state(second.OPEN)
+        set_state = first.set_state
 
-        connection._cleanup_channel(1)
+        def close_again(state):
+            first.set_state = set_state
+            set_state(state)
+            connection.close()
 
-        self.assertFalse(connection._channels)
+        first.set_state = close_again
+        connection.close()
 
-    def test_connection_cleanup_multiple_channels(self):
-        connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
-
-        for index in range(1, 10):
-            connection._channels[index] = Channel(index, connection, 0.1)
-
-        for index in range(1, 10):
-            connection._cleanup_channel(index)
-
-        self.assertFalse(connection._channels)
-
-    def test_connection_cleanup_channel_does_not_exist(self):
-        connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
-        connection._channels[1] = Channel(1, connection, 0.1)
-
-        connection._cleanup_channel(2)
-
-        self.assertEqual(len(connection._channels), 1)
+        self.assertTrue(first.is_closed)
+        self.assertTrue(second.is_closed)
+        self.assertFalse(connection.channels)

@@ -92,7 +92,6 @@ class Channel0:
         :param specification.Connection.Close frame_in: Amqp frame.
         :return:
         """
-        self._set_connection_state(Stateful.CLOSED)
         if frame_in.reply_code != 200:
             reply_text = try_utf8_decode(frame_in.reply_text)
             message = (
@@ -101,6 +100,7 @@ class Channel0:
             exception = AMQPConnectionError(message,
                                             reply_code=frame_in.reply_code)
             self._connection.exceptions.append(exception)
+        self._set_connection_state(Stateful.CLOSED)
 
     def _close_connection_ok(self) -> None:
         """Connection CloseOk frame received.

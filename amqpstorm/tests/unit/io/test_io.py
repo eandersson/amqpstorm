@@ -1,5 +1,6 @@
 import socket
 import ssl
+import threading
 
 from unittest import mock
 
@@ -11,6 +12,33 @@ from amqpstorm.tests.utility import TestFramework
 
 
 class IOTests(TestFramework):
+
+    def test_io_close_from_inbound_thread(self):
+        io = IO(FakeConnection().parameters)
+        io._inbound_thread = threading.current_thread()
+        io._running.set()
+
+        io.close()
+
+        self.assertFalse(io._running.is_set())
+        self.assertIsNone(io._inbound_thread)
+
+    def test_io_close_joins_reader_even_if_another_close_clears_it(self):
+        connection = FakeConnection()
+        io = IO(connection.parameters)
+        reader = mock.Mock(spec=threading.Thread)
+        io._inbound_thread = reader
+        current = threading.current_thread()
+
+        def clear_reader():
+            io._inbound_thread = None
+            return current
+
+        with mock.patch('amqpstorm.io.threading.current_thread', clear_reader):
+            io.close()
+
+        reader.join.assert_called_once_with(timeout=connection.parameters['timeout'])
+        self.assertIsNone(io._inbound_thread)
 
     def test_io_socket_close(self):
         connection = FakeConnection()

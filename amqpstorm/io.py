@@ -126,11 +126,12 @@ class IO:
         :return:
         """
         with self._wr_lock, self._rd_lock:
-            self._running.clear()
+            self.stop_inbound()
             self._close_socket()
 
-        if self._inbound_thread:
-            self._inbound_thread.join(timeout=self._parameters['timeout'])
+        inbound_thread = self._inbound_thread
+        if inbound_thread and inbound_thread is not threading.current_thread():
+            inbound_thread.join(timeout=self._parameters['timeout'])
 
         self.socket = None
         self.poller = None
@@ -159,6 +160,10 @@ class IO:
         :return:
         """
         self._inbound_thread = self._create_inbound_thread()
+
+    def stop_inbound(self) -> None:
+        """Stop the inbound loop after the current iteration."""
+        self._running.clear()
 
     def write_to_socket(self, frame_data: bytes) -> None:
         """Write data to the socket.

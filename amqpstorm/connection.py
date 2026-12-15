@@ -205,17 +205,17 @@ class Connection(Stateful):
         LOGGER.debug('Opening a new Channel')
         if not compatibility.is_integer(rpc_timeout):
             raise AMQPInvalidArgument('rpc_timeout should be an integer')
-        elif self.is_closed:
-            raise AMQPConnectionError('connection closed')
 
         with self.lock:
+            if self.is_closed or self.is_closing:
+                raise AMQPConnectionError('connection closed')
             channel_id = self._get_next_available_channel_id()
             channel = Channel(channel_id, self, rpc_timeout)
             self._channels[channel_id] = channel
             if not lazy:
                 channel.open()
         LOGGER.debug('Channel #%d Opened', channel_id)
-        return self._channels[channel_id]
+        return channel
 
     def check_for_errors(self) -> None:
         """Check Connection for errors.
@@ -224,14 +224,18 @@ class Connection(Stateful):
                                      encountered an error.
         :return:
         """
-        if not self.exceptions:
-            if not self.is_closed:
-                return
-            why = AMQPConnectionError('connection closed')
-            self.exceptions.append(why)
-        self.set_state(self.CLOSED)
-        self.close()
-        raise self.exceptions[0]
+        if not self.exceptions and not self.is_closed:
+            return
+        with self.lock:
+            if not self.exceptions:
+                if not self.is_closed:
+                    return
+                self.exceptions.append(AMQPConnectionError('connection closed'))
+            error = self.exceptions[0]
+            if not self.is_closed or self._channels or self.socket is not None:
+                self.set_state(self.CLOSED)
+                self._close()
+        raise error
 
     def close(self) -> None:
         """Close the Connection.
@@ -240,8 +244,11 @@ class Connection(Stateful):
                                      encountered an error.
         :return:
         """
-        LOGGER.debug('Connection Closing')
         self._user_closed = True
+        self._close()
+
+    def _close(self) -> None:
+        LOGGER.debug('Connection Closing')
         if not self.is_closed:
             self.set_state(self.CLOSING)
         self.heartbeat.stop()
@@ -264,11 +271,12 @@ class Connection(Stateful):
                                      encountered an error.
         """
         LOGGER.debug('Connection Opening')
-        self.set_state(self.OPENING)
-        self._exceptions = []
-        self._channels = {}
-        self._last_channel_id = None
-        self._user_closed = False
+        with self.lock:
+            self.set_state(self.OPENING)
+            self._exceptions.clear()
+            self._channels = {}
+            self._last_channel_id = None
+            self._user_closed = False
         self._io.open()
         self._send_handshake()
         self._io.start_inbound()
@@ -308,10 +316,13 @@ class Connection(Stateful):
 
         :return:
         """
-        for channel_id in list(self._channels):
-            self._channels[channel_id].set_state(Channel.CLOSED)
-            self._channels[channel_id].close()
-            self._cleanup_channel(channel_id)
+        with self.lock:
+            channels = list(self._channels.values())
+            self._channels.clear()
+            for channel in channels:
+                if self.exceptions and not self._user_closed:
+                    channel.exceptions.append(self.exceptions[0])
+                channel._finalize_close()
 
     def _get_next_available_channel_id(self) -> int:
         """Returns the next available channel id.
@@ -375,22 +386,15 @@ class Connection(Stateful):
             self.heartbeat.register_read()
             if channel_id == 0:
                 self._channel0.on_frame(frame_in)
-            elif channel_id in self._channels:
-                self._channels[channel_id].on_frame(frame_in)
+                if self.is_closed:
+                    self._io.stop_inbound()
+                    break
+            elif channel_id is not None:
+                channel = self._channels.get(channel_id)
+                if channel is not None:
+                    channel.on_frame(frame_in)
 
         return data_in
-
-    def _cleanup_channel(self, channel_id: int) -> None:
-        """Remove the channel from the list of available channels.
-
-        :param int channel_id: Channel id
-
-        :return:
-        """
-        with self.lock:
-            if channel_id not in self._channels:
-                return
-            del self._channels[channel_id]
 
     def _send_handshake(self) -> None:
         """Send a RabbitMQ Handshake.

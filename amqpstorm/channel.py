@@ -240,6 +240,12 @@ class Channel(BaseChannel):
                 yield message.to_tuple()
                 continue
             yield message
+        self._check_consumer_exit()
+
+    def _check_consumer_exit(self) -> None:
+        if not self._user_initiated_close():
+            self._connection.check_for_errors()
+            self.check_for_exceptions()
 
     def _user_initiated_close(self) -> bool:
         return self._user_closed or self._connection._user_closed
@@ -264,7 +270,6 @@ class Channel(BaseChannel):
         self._user_closed = True
         try:
             if self._connection.is_closed or not self.is_open:
-                self.stop_consuming()
                 LOGGER.debug('Channel #%d forcefully Closed', self.channel_id)
                 return
             self.set_state(self.CLOSING)
@@ -281,10 +286,14 @@ class Channel(BaseChannel):
                 connection_adapter=self._connection
             )
         finally:
-            if self._inbound:
-                self._inbound.clear()
-            self.set_state(self.CLOSED)
+            self._finalize_close()
         LOGGER.debug('Channel #%d Closed', self.channel_id)
+
+    def _finalize_close(self) -> None:
+        self.set_state(self.CLOSED)
+        self.remove_consumer_tag()
+        if self._inbound:
+            self._inbound.clear()
 
     def check_for_errors(self) -> None:
         """Check connection and channel for errors.
@@ -362,7 +371,7 @@ class Channel(BaseChannel):
         elif frame_in.name == 'Channel.Close':
             self._close_channel(frame_in)
         elif frame_in.name == 'Channel.Flow':
-            self.write_frame(commands.Channel.FlowOk(frame_in.active))
+            self._connection.write_frame(self.channel_id, commands.Channel.FlowOk(frame_in.active))
         else:
             LOGGER.error(
                 '[Channel%d] Unhandled Frame: %s -- %s',
@@ -449,6 +458,7 @@ class Channel(BaseChannel):
                 to_tuple=to_tuple,
                 auto_decode=auto_decode
             )
+        self._check_consumer_exit()
 
     def stop_consuming(self) -> None:
         """Stop consuming messages.
@@ -530,13 +540,17 @@ class Channel(BaseChannel):
 
         :rtype: Message
         """
-        if len(self._inbound) < 2:
+        inbound = self._inbound
+        if inbound is None or len(inbound) < 2:
             return None
-        headers = self._build_message_headers()
-        if not headers:
+        try:
+            headers = self._build_message_headers()
+            if not headers:
+                return None
+            basic_deliver, content_header = headers
+            body = self._build_message_body(content_header.body_size)
+        except IndexError:
             return None
-        basic_deliver, content_header = headers
-        body = self._build_message_body(content_header.body_size)
 
         message = message_impl(channel=self,
                                body=body,
@@ -550,7 +564,10 @@ class Channel(BaseChannel):
 
         :rtype: tuple,None
         """
-        basic_deliver = self._inbound.popleft()
+        inbound = self._inbound
+        if inbound is None:
+            return None
+        basic_deliver = inbound.popleft()
         if not isinstance(basic_deliver, commands.Basic.Deliver):
             LOGGER.warning(
                 'Received an out-of-order frame: %s was '
@@ -558,7 +575,7 @@ class Channel(BaseChannel):
                 type(basic_deliver)
             )
             return None
-        content_header = self._inbound.popleft()
+        content_header = inbound.popleft()
         if not isinstance(content_header, ContentHeader):
             LOGGER.warning(
                 'Received an out-of-order frame: %s was '
@@ -577,11 +594,12 @@ class Channel(BaseChannel):
         body_parts: list[bytes] = []
         body_len = 0
         while body_len < body_size:
-            if not self._inbound:
+            inbound = self._inbound
+            if not inbound:
                 self.check_for_errors()
                 time.sleep(IDLE_WAIT)
                 continue
-            body_piece: Any = self._inbound.popleft()
+            body_piece: Any = inbound.popleft()
             if not body_piece.value:
                 break
             body_parts.append(body_piece.value)
@@ -597,15 +615,9 @@ class Channel(BaseChannel):
         self.set_state(self.CLOSING)
         if not self._connection.is_closed:
             try:
-                self.write_frame(commands.Channel.CloseOk())
+                self._connection.write_frame(self.channel_id, commands.Channel.CloseOk())
             except AMQPError:
                 pass
-        self.remove_consumer_tag()
-        if self._inbound:
-            self._inbound.clear()
-            # Releases the buffer; channel is being torn down so no further
-            # reads are expected.
-            self._inbound = None  # type: ignore[assignment]
         reply_text = try_utf8_decode(frame_in.reply_text)
         self.exceptions.append(AMQPChannelError(
             f'Channel {self._channel_id} was closed by remote server: '
@@ -613,3 +625,9 @@ class Channel(BaseChannel):
             reply_code=frame_in.reply_code
         ))
         self.set_state(self.CLOSED)
+        self.remove_consumer_tag()
+        if self._inbound:
+            self._inbound.clear()
+            # Releases the buffer; channel is being torn down so no further
+            # reads are expected.
+            self._inbound = None  # type: ignore[assignment]

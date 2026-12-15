@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 from pamqp.header import ContentHeader
 from pamqp import commands
@@ -102,6 +103,46 @@ class ChannelFrameTests(TestFramework):
             'Channel 0 was closed by remote server: travis-ci',
             channel.check_for_errors
         )
+
+    def test_channel_error_is_visible_when_state_becomes_closed(self):
+        channel = Channel(1, FakeConnection(), rpc_timeout=1)
+        channel.set_state(channel.OPEN)
+        set_state = channel.set_state
+        errors_at_close = []
+
+        def observe_state(state):
+            set_state(state)
+            if channel.is_closed:
+                errors_at_close.extend(channel.exceptions)
+
+        channel.set_state = observe_state
+        channel.on_frame(commands.Channel.Close(
+            reply_code=406, reply_text='precondition failed'
+        ))
+
+        self.assertEqual(len(errors_at_close), 1)
+        self.assertIsInstance(errors_at_close[0], AMQPChannelError)
+        self.assertEqual(errors_at_close[0].error_code, 406)
+
+    def test_reader_can_reply_while_connection_lock_is_held(self):
+        for frame, reply in (
+            (commands.Channel.Close(reply_code=406), commands.Channel.CloseOk),
+            (commands.Channel.Flow(active=False), commands.Channel.FlowOk),
+        ):
+            with self.subTest(frame=frame.name):
+                connection = FakeConnection()
+                channel = Channel(7, connection, rpc_timeout=1)
+                channel.set_state(channel.OPEN)
+                connection.exceptions.append(AMQPConnectionError('socket reset'))
+
+                with ThreadPoolExecutor(max_workers=1) as reader, connection.lock:
+                    reader.submit(channel.on_frame, frame).result(timeout=2)
+
+                channel_id, response = connection.frames_out.pop()
+                self.assertEqual(channel_id, 7)
+                self.assertIsInstance(response, reply)
+                self.assertRaisesRegex(AMQPConnectionError, 'socket reset',
+                                       connection.check_for_errors)
 
     def test_channel_close_frame_when_connection_closed(self):
         connection = FakeConnection(state=FakeConnection.CLOSED)

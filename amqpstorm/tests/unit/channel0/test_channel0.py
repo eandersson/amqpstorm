@@ -67,6 +67,25 @@ class Channel0Tests(TestFramework):
         self.assertTrue(connection.is_closed)
         self.assertRaises(AMQPConnectionError, connection.check_for_errors)
 
+    def test_connection_error_is_visible_when_state_becomes_closed(self):
+        connection = FakeConnection()
+        set_state = connection.set_state
+        errors_at_close = []
+
+        def observe_state(state):
+            set_state(state)
+            if connection.is_closed:
+                errors_at_close.extend(connection.exceptions)
+
+        connection.set_state = observe_state
+        connection._channel0.on_frame(Connection.Close(
+            reply_code=320, reply_text='broker shutdown'
+        ))
+
+        self.assertEqual(len(errors_at_close), 1)
+        self.assertIsInstance(errors_at_close[0], AMQPConnectionError)
+        self.assertEqual(errors_at_close[0].error_code, 320)
+
     def test_channel0_send_start_ok_plain(self):
         connection = FakeConnection()
         connection.parameters['username'] = 'guest'
