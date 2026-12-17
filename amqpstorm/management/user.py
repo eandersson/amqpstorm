@@ -27,7 +27,7 @@ class User(ManagementHandler):
 
         :rtype: dict
         """
-        return self.http_client.get(API_USER % username)
+        return self.http_client.get(API_USER % quote(username, ''))
 
     def list(self) -> List[dict[str, Any]]:
         """List all Users.
@@ -57,7 +57,7 @@ class User(ManagementHandler):
             'password': password,
             'tags': tags
         })
-        return self.http_client.put(API_USER % username,
+        return self.http_client.put(API_USER % quote(username, ''),
                                     payload=user_payload)
 
     def delete(self, username: str | List[str]) -> dict[str, Any]:
@@ -75,7 +75,7 @@ class User(ManagementHandler):
                 API_USERS_BULK_DELETE,
                 payload=json.dumps({'users': username})
             )
-        return self.http_client.delete(API_USER % username)
+        return self.http_client.delete(API_USER % quote(username, ''))
 
     def get_permission(self, username: str, virtual_host: str) -> dict[str, Any]:
         """Get User permissions for the configured virtual host.
@@ -92,7 +92,7 @@ class User(ManagementHandler):
         return self.http_client.get(API_USER_VIRTUAL_HOST_PERMISSIONS %
                                     (
                                         virtual_host,
-                                        username
+                                        quote(username, '')
                                     ))
 
     def get_permissions(self, username: str) -> dict[str, Any]:
@@ -107,7 +107,7 @@ class User(ManagementHandler):
         """
         return self.http_client.get(API_USER_PERMISSIONS %
                                     (
-                                        username
+                                        quote(username, '')
                                     ))
 
     def set_permission(
@@ -143,7 +143,7 @@ class User(ManagementHandler):
         return self.http_client.put(API_USER_VIRTUAL_HOST_PERMISSIONS %
                                     (
                                         virtual_host,
-                                        username
+                                        quote(username, '')
                                     ),
                                     payload=permission_payload)
 
@@ -163,5 +163,5 @@ class User(ManagementHandler):
             API_USER_VIRTUAL_HOST_PERMISSIONS %
             (
                 virtual_host,
-                username
+                quote(username, '')
             ))

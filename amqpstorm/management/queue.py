@@ -34,7 +34,7 @@ class Queue(ManagementHandler):
         return self.http_client.get(
             API_QUEUE % (
                 virtual_host,
-                queue
+                quote(queue, '')
             )
         )
 
@@ -107,7 +107,7 @@ class Queue(ManagementHandler):
         return self.http_client.put(
             API_QUEUE % (
                 quote(virtual_host, ''),
-                queue
+                quote(queue, '')
             ),
             payload=queue_payload)
 
@@ -126,7 +126,7 @@ class Queue(ManagementHandler):
         return self.http_client.delete(API_QUEUE %
                                        (
                                            virtual_host,
-                                           queue
+                                           quote(queue, '')
                                        ))
 
     def purge(self, queue: str, virtual_host: str = '/') -> None:
@@ -144,7 +144,7 @@ class Queue(ManagementHandler):
         return self.http_client.delete(API_QUEUE_PURGE %
                                        (
                                            virtual_host,
-                                           queue
+                                           quote(queue, '')
                                        ))
 
     def bindings(
@@ -164,7 +164,7 @@ class Queue(ManagementHandler):
         return self.http_client.get(API_QUEUE_BINDINGS %
                                     (
                                         virtual_host,
-                                        queue
+                                        quote(queue, '')
                                     ))
 
     def bind(
@@ -200,8 +200,8 @@ class Queue(ManagementHandler):
         return self.http_client.post(API_QUEUE_BIND %
                                      (
                                          virtual_host,
-                                         exchange,
-                                         queue
+                                         quote(exchange, ''),
+                                         quote(queue, '')
                                      ),
                                      payload=bind_payload)
 
@@ -237,8 +237,8 @@ class Queue(ManagementHandler):
         return self.http_client.delete(API_QUEUE_UNBIND %
                                        (
                                            virtual_host,
-                                           exchange,
-                                           queue,
+                                           quote(exchange, ''),
+                                           quote(queue, ''),
                                            properties_key or routing_key
                                        ),
                                        payload=unbind_payload)
