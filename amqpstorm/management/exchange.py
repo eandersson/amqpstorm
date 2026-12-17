@@ -32,7 +32,7 @@ class Exchange(ManagementHandler):
             API_EXCHANGE
             % (
                 virtual_host,
-                exchange)
+                quote(exchange, ''))
         )
 
     def list(
@@ -111,7 +111,7 @@ class Exchange(ManagementHandler):
         return self.http_client.put(API_EXCHANGE %
                                     (
                                         quote(virtual_host, ''),
-                                        exchange
+                                        quote(exchange, '')
                                     ),
                                     payload=exchange_payload)
 
@@ -130,7 +130,7 @@ class Exchange(ManagementHandler):
         return self.http_client.delete(API_EXCHANGE %
                                        (
                                            virtual_host,
-                                           exchange
+                                           quote(exchange, '')
                                        ))
 
     def bindings(
@@ -150,7 +150,7 @@ class Exchange(ManagementHandler):
         return self.http_client.get(API_EXCHANGE_BINDINGS %
                                     (
                                         virtual_host,
-                                        exchange
+                                        quote(exchange, '')
                                     ))
 
     def bind(
@@ -186,8 +186,8 @@ class Exchange(ManagementHandler):
         return self.http_client.post(API_EXCHANGE_BIND %
                                      (
                                          virtual_host,
-                                         source,
-                                         destination
+                                         quote(source, ''),
+                                         quote(destination, '')
                                      ),
                                      payload=bind_payload)
 
@@ -223,8 +223,8 @@ class Exchange(ManagementHandler):
         return self.http_client.delete(API_EXCHANGE_UNBIND %
                                        (
                                            virtual_host,
-                                           source,
-                                           destination,
+                                           quote(source, ''),
+                                           quote(destination, ''),
                                            properties_key or routing_key
                                        ),
                                        payload=unbind_payload)
