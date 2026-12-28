@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 from typing import List
 
+from amqpstorm.compatibility import quote
 from amqpstorm.management.base import ManagementHandler
 
 API_CHANNEL = 'channels/%s'
@@ -22,7 +23,7 @@ class Channel(ManagementHandler):
 
         :rtype: dict
         """
-        return self.http_client.get(API_CHANNEL % channel)
+        return self.http_client.get(API_CHANNEL % quote(channel, ''))
 
     def list(
         self,

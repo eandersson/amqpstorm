@@ -24,7 +24,9 @@ class Connection(ManagementHandler):
 
         :rtype: dict
         """
-        return self.http_client.get(API_CONNECTION % connection)
+        return self.http_client.get(
+            API_CONNECTION % quote(connection, '')
+        )
 
     def list(
         self,
