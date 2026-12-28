@@ -64,6 +64,32 @@ class UrlQuotingTests(TestFramework):
             'bindings/%2F/e/ex%2F1/e/ex%232/key',
         ])
 
+    def test_queue_unbind_key_is_quoted(self):
+        client = RecordingHTTPClient()
+        api = Queue(client)
+
+        api.unbind('queue', 'ex', routing_key='logs.#', virtual_host='/')
+        api.unbind('queue', 'ex', properties_key='a/b.#', virtual_host='/')
+
+        self.assertEqual(client.paths, [
+            'bindings/%2F/e/ex/q/queue/logs.%23',
+            'bindings/%2F/e/ex/q/queue/a%2Fb.%23',
+        ])
+
+    def test_exchange_unbind_key_is_quoted(self):
+        client = RecordingHTTPClient()
+        api = Exchange(client)
+
+        api.unbind(destination='dst', source='src', routing_key='logs.#',
+                   virtual_host='/')
+        api.unbind(destination='dst', source='src', properties_key='a/b.#',
+                   virtual_host='/')
+
+        self.assertEqual(client.paths, [
+            'bindings/%2F/e/src/e/dst/logs.%23',
+            'bindings/%2F/e/src/e/dst/a%2Fb.%23',
+        ])
+
     def test_basic_get_queue_name_is_quoted(self):
         client = RecordingHTTPClient()
 

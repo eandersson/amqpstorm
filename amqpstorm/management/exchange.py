@@ -225,6 +225,6 @@ class Exchange(ManagementHandler):
                                            virtual_host,
                                            quote(source, ''),
                                            quote(destination, ''),
-                                           properties_key or routing_key
+                                           quote(properties_key or routing_key, '')
                                        ),
                                        payload=unbind_payload)
