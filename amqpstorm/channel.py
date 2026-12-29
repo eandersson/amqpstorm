@@ -412,12 +412,13 @@ class Channel(BaseChannel):
                                                    auto_decode=auto_decode,
                                                    empty_timeout=None):
             consumer_tag = message._method.get('consumer_tag')
+            callback = self._get_consumer_callback(consumer_tag)
             if to_tuple:
                 # noinspection PyCallingNonCallable
-                self._consumer_callbacks[consumer_tag](*message.to_tuple())
+                callback(*message.to_tuple())
                 continue
             # noinspection PyCallingNonCallable
-            self._consumer_callbacks[consumer_tag](message)
+            callback(message)
 
     def rpc_request(
         self,
@@ -495,6 +496,22 @@ class Channel(BaseChannel):
         """
         self.check_for_errors()
         self._connection.write_frames(self.channel_id, frames_out)
+
+    def _get_consumer_callback(self, consumer_tag: str) -> Any:
+        """Get the callback for a consumer.
+
+            The first message can arrive before Basic.consume, running in
+            another thread, has stored the callback. Basic.consume holds the
+            channel lock until it has, so wait for the lock and try again.
+
+        :param str consumer_tag: Consumer tag.
+
+        :return:
+        """
+        if consumer_tag not in self._consumer_callbacks:
+            with self.lock:
+                return self._consumer_callbacks[consumer_tag]
+        return self._consumer_callbacks[consumer_tag]
 
     def _basic_cancel(self, frame_in: Any) -> None:
         """Handle a Basic Cancel frame.
