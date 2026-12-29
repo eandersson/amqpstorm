@@ -93,6 +93,25 @@ class ChannelTests(TestFramework):
         channel.close()
         self.assertTrue(channel._user_closed)
 
+    def test_channel_stop_consuming_cancels_every_consumer(self):
+        cancelled = []
+
+        def on_cancel(_, frame_out):
+            cancelled.append(frame_out.consumer_tag)
+            channel.rpc.on_frame(
+                commands.Basic.CancelOk(consumer_tag=frame_out.consumer_tag)
+            )
+
+        channel = Channel(0, FakeConnection(on_write=on_cancel), 1)
+        channel.set_state(channel.OPEN)
+        for tag in ('a', 'b', 'c'):
+            channel.add_consumer_tag(tag)
+
+        channel.stop_consuming()
+
+        self.assertEqual(cancelled, ['a', 'b', 'c'])
+        self.assertFalse(channel.consumer_tags)
+
     def test_channel_open_clears_user_closed_flag(self):
         def on_open_ok(_, frame_out):
             if isinstance(frame_out, commands.Channel.Open):
