@@ -322,6 +322,39 @@ class ConnectionTests(TestFramework):
 
         self.assertTrue(connection.is_open)
 
+    def test_connection_open_cleans_up_when_handshake_times_out(self):
+        connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
+        client, server = socket.socketpair()
+        self.addCleanup(server.close)
+        self.addCleanup(client.close)
+        connection._io._find_address_and_connect = lambda _: client
+        wait_for_state = connection._wait_for_connection_state
+        inbound_threads = []
+
+        def wait(state):
+            inbound_threads.append(connection._io._inbound_thread)
+            wait_for_state(state, rpc_timeout=0.01)
+
+        connection._wait_for_connection_state = wait
+
+        self.assertRaisesRegex(AMQPConnectionError, 'connection timed out',
+                               connection.open)
+
+        self.assertTrue(connection.is_closed)
+        self.assertIsNone(connection.socket)
+        self.assertEqual(client.fileno(), -1)
+        self.assertFalse(inbound_threads[0].is_alive())
+
+    def test_connection_closed_when_connect_fails(self):
+        connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
+        connection._io._find_address_and_connect = mock.Mock(
+            side_effect=AMQPConnectionError('refused'))
+
+        self.assertRaisesRegex(AMQPConnectionError, 'refused',
+                               connection.open)
+
+        self.assertTrue(connection.is_closed)
+
     def test_connection_reports_io_errors_across_reopen(self):
         connection = Connection('127.0.0.1', 'guest', 'guest', heartbeat=0,
                                 lazy=True)
