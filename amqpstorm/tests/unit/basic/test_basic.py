@@ -198,6 +198,32 @@ class BasicTests(TestFramework):
         self.assertTrue(basic_publish.mandatory)
         self.assertIn('key', dict(content_header.properties)['headers'])
 
+    def test_basic_publish_text_with_blank_content_encoding(self):
+        """Received messages have None for every property not set."""
+        connection = FakeConnection()
+        channel = Channel(9, connection, 0.0001)
+        channel.set_state(Channel.OPEN)
+
+        for blank in (None, ''):
+            channel.basic.publish('h\xe9llo', 'travis-ci',
+                                  properties={'content_encoding': blank})
+
+            _, header, body = connection.get_last_frame()
+            self.assertEqual(body.value, b'h\xc3\xa9llo')
+            self.assertEqual(header.properties.content_encoding, 'utf-8')
+
+    def test_basic_publish_bytes_keeps_blank_content_encoding(self):
+        connection = FakeConnection()
+        channel = Channel(9, connection, 0.0001)
+        channel.set_state(Channel.OPEN)
+
+        channel.basic.publish(b'\xff', 'travis-ci',
+                              properties={'content_encoding': None})
+
+        _, header, body = connection.get_last_frame()
+        self.assertEqual(body.value, b'\xff')
+        self.assertIsNone(header.properties.content_encoding)
+
     def test_basic_publish_confirms_ack(self):
         def on_publish_return_ack(*_):
             channel.rpc.on_frame(commands.Basic.Ack())

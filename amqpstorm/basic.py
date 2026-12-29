@@ -403,9 +403,10 @@ class Basic(Handler):
         """
         if 'content_encoding' not in properties:
             properties['content_encoding'] = 'utf-8'
-        encoding = properties['content_encoding']
         if isinstance(body, str):
-            body = bytes(body, encoding=encoding)
+            if not properties['content_encoding']:
+                properties['content_encoding'] = 'utf-8'
+            body = bytes(body, encoding=properties['content_encoding'])
         return body
 
     def _get_message(
