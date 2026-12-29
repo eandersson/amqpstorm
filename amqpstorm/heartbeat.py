@@ -22,6 +22,7 @@ class Heartbeat:
         self.send_heartbeat_impl = send_heartbeat_impl
         self.timer_impl = timer
         self._lock = threading.Lock()
+        self._send_lock = threading.Lock()
         self._running = threading.Event()
         self._timer: threading.Timer | None = None
         self._exceptions: list[Exception] | None = None
@@ -77,20 +78,20 @@ class Heartbeat:
     def _check_for_life_signs(self) -> bool:
         """Check Connection for life signs.
 
-            First check if any data has been sent, if not send a heartbeat
-            to the remote server.
-
             If we have not received any data what so ever within two
             intervals, we need to raise an exception so that we can
             close the connection.
+
+            If no data has been sent, send a heartbeat to the remote server.
+            This is done last, because it blocks for as long as another
+            thread is stuck writing to the socket.
 
         :rtype: bool
         """
         if not self._running.is_set():
             return False
-        if self._writes_since_check == 0:
-            self.send_heartbeat_impl()
         with self._lock:
+            heartbeat_needed = self._writes_since_check == 0
             try:
                 if self._reads_since_check == 0:
                     self._threshold += 1
@@ -104,7 +105,24 @@ class Heartbeat:
                 self._reads_since_check = 0
                 self._writes_since_check = 0
 
-        return self._start_new_timer()
+        timer_started = self._start_new_timer()
+        if heartbeat_needed:
+            self._send_heartbeat()
+        return timer_started
+
+    def _send_heartbeat(self) -> None:
+        """Send a heartbeat, unless a previous one is still being sent.
+
+        :return:
+        """
+        if not self._send_lock.acquire(blocking=False):
+            return
+        try:
+            self.send_heartbeat_impl()
+            # The heartbeat itself does not count as a write.
+            self._writes_since_check = 0
+        finally:
+            self._send_lock.release()
 
     def _raise_or_append_exception(self) -> None:
         """The connection is presumably dead and we need to raise or

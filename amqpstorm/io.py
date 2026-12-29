@@ -186,9 +186,13 @@ class IO:
                         raise OSError('connection/socket error')
                     total_bytes_written += bytes_written
                 except TimeoutError:
-                    pass
+                    if self._exceptions:
+                        # Already reported as dead, e.g. by the heartbeat.
+                        return
                 except OSError as why:
                     if why.errno in (EWOULDBLOCK, EAGAIN):
+                        if self._exceptions:
+                            return
                         continue
                     self._exceptions.append(AMQPConnectionError(why))
                     return
