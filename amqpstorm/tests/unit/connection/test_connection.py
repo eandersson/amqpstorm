@@ -660,6 +660,69 @@ class ConnectionTests(TestFramework):
         # We should now have three channels.
         self.assertEqual(3, len(connection._channels))
 
+    def _open_connection_with_fake_broker(self):
+        connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
+        connection.set_state(connection.OPEN)
+        opened = []
+
+        def on_write_frame(channel_id, frame_out):
+            channel = connection._channels[channel_id]
+            if isinstance(frame_out, commands.Channel.Open):
+                opened.append(channel_id)
+                channel.on_frame(commands.Channel.OpenOk())
+            elif isinstance(frame_out, commands.Channel.Close):
+                channel.on_frame(commands.Channel.CloseOk())
+
+        connection.write_frame = on_write_frame
+        return connection, opened
+
+    def test_connection_lazy_channel_id_taken_by_other_channel(self):
+        connection, opened = self._open_connection_with_fake_broker()
+
+        channel1 = connection.channel(rpc_timeout=1, lazy=True)
+        channel2 = connection.channel(rpc_timeout=1)
+        channel1.open()
+
+        self.assertEqual(opened, [1, 2])
+        self.assertIs(connection._channels[int(channel1)], channel1)
+        self.assertIs(connection._channels[int(channel2)], channel2)
+
+    def test_connection_reopened_channel_id_taken_by_other_channel(self):
+        connection, opened = self._open_connection_with_fake_broker()
+
+        channel1 = connection.channel(rpc_timeout=1)
+        channel1.close()
+        channel2 = connection.channel(rpc_timeout=1)
+        channel1.open()
+
+        self.assertEqual(opened, [1, 1, 2])
+        self.assertIs(connection._channels[int(channel1)], channel1)
+        self.assertIs(connection._channels[int(channel2)], channel2)
+
+    def test_connection_id_is_reserved_before_channel_is_open(self):
+        connection, _ = self._open_connection_with_fake_broker()
+
+        channel1 = connection.channel(rpc_timeout=1, lazy=True)
+        connection._register_channel(channel1)
+        channel2 = connection.channel(rpc_timeout=1)
+
+        self.assertTrue(channel1.is_opening)
+        self.assertNotEqual(int(channel1), int(channel2))
+
+    def test_connection_reopened_channel_keeps_id_when_free(self):
+        connection, opened = self._open_connection_with_fake_broker()
+
+        channel = connection.channel(rpc_timeout=1)
+        channel.close()
+        channel.open()
+        # The channels are forgotten when the connection is re-opened.
+        channel.close()
+        connection._channels.clear()
+        channel.open()
+
+        self.assertEqual(opened, [1, 1, 1])
+        self.assertIs(connection._channels[1], channel)
+
     def test_connection_open_many_channels(self):
         connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
         connection.set_state(connection.OPEN)
