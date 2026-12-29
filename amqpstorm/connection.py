@@ -277,10 +277,15 @@ class Connection(Stateful):
             self._channels = {}
             self._last_channel_id = None
             self._user_closed = False
-        self._io.open()
-        self._send_handshake()
-        self._io.start_inbound()
-        self._wait_for_connection_state(state=Stateful.OPEN)
+        try:
+            self._io.open()
+            self._send_handshake()
+            self._io.start_inbound()
+            self._wait_for_connection_state(state=Stateful.OPEN)
+        except Exception:
+            self._io.close()
+            self.set_state(self.CLOSED)
+            raise
         self.heartbeat.start(self._exceptions)
         LOGGER.debug('Connection Opened')
 
