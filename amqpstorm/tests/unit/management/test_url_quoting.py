@@ -90,6 +90,17 @@ class UrlQuotingTests(TestFramework):
             'bindings/%2F/e/src/e/dst/a%2Fb.%23',
         ])
 
+    def test_unbind_without_routing_key(self):
+        client = RecordingHTTPClient()
+
+        Queue(client).unbind('queue', 'ex')
+        Exchange(client).unbind(destination='dst', source='src')
+
+        self.assertEqual(client.paths, [
+            'bindings/%2F/e/ex/q/queue/~',
+            'bindings/%2F/e/src/e/dst/~',
+        ])
+
     def test_basic_get_queue_name_is_quoted(self):
         client = RecordingHTTPClient()
 

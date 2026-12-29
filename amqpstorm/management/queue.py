@@ -226,10 +226,12 @@ class Queue(ManagementHandler):
 
         :rtype: None
         """
+        # RabbitMQ uses '~' as the key of a binding without a routing key.
+        properties_key = properties_key or routing_key or '~'
         unbind_payload = json.dumps({
             'destination': queue,
             'destination_type': 'q',
-            'properties_key': properties_key or routing_key,
+            'properties_key': properties_key,
             'source': exchange,
             'vhost': virtual_host
         })
@@ -239,6 +241,6 @@ class Queue(ManagementHandler):
                                            virtual_host,
                                            quote(exchange, ''),
                                            quote(queue, ''),
-                                           quote(properties_key or routing_key, '')
+                                           quote(properties_key, '')
                                        ),
                                        payload=unbind_payload)
