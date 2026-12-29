@@ -850,6 +850,34 @@ class ChannelStartConsumingTests(TestFramework):
             self.assertFalse(channel.consumer_tags)
             self.assertFalse(channel._user_initiated_close())
 
+    def test_channel_message_received_before_callback_is_stored(self):
+        """basic.consume holds the lock until the callback is stored."""
+        channel = Channel(0, FakeConnection(), 360)
+        channel.set_state(channel.OPEN)
+        channel._consumer_callbacks['other'] = lambda _: None
+        channel._inbound.extend([
+            commands.Basic.Deliver(consumer_tag='new'),
+            ContentHeader(body_size=0),
+        ])
+        received = []
+        errors = []
+
+        def consume():
+            try:
+                channel.process_data_events()
+            except KeyError as why:
+                errors.append(why)
+
+        with channel.lock:
+            thread = threading.Thread(target=consume)
+            thread.start()
+            thread.join(0.1)
+            channel._consumer_callbacks['new'] = received.append
+        thread.join(5)
+
+        self.assertFalse(errors)
+        self.assertEqual(len(received), 1)
+
     def test_channel_start_consuming(self):
         self.msg = None
         consumer_tag = 'travis-ci'
