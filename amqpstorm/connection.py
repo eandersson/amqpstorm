@@ -324,6 +324,27 @@ class Connection(Stateful):
                     channel.exceptions.append(self.exceptions[0])
                 channel._finalize_close()
 
+    def _register_channel(self, channel: Channel) -> None:
+        """Make sure that a channel that is about to be opened owns its id.
+
+            The id of a closed, or not yet opened, channel can be handed out
+            to another channel. In that case the channel gets a new id.
+
+        :param Channel channel: Channel that is about to be opened.
+
+        :raises AMQPConnectionError: Raises if there is no available channel.
+
+        :return:
+        """
+        with self.lock:
+            channel_id = channel.channel_id
+            if self._channels.get(channel_id, channel) is not channel:
+                channel_id = self._get_next_available_channel_id()
+                channel._channel_id = channel_id
+            self._channels[channel_id] = channel
+            # Set while holding the lock, so that the id stays reserved.
+            channel.set_state(channel.OPENING)
+
     def _get_next_available_channel_id(self) -> int:
         """Returns the next available channel id.
 
