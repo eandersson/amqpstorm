@@ -457,12 +457,38 @@ class Basic(Handler):
         confirm_uuid = self._channel.rpc.register_request(['Basic.Ack',
                                                            'Basic.Nack'])
         self._channel.write_frames(frames_out)
-        result = self._channel.rpc.get_request(confirm_uuid, raw=True)
+        if self._channel._publish_seq is not None:
+            self._channel._publish_seq += 1
+        result = self._wait_for_confirm(confirm_uuid)
         if mandatory:
             self._channel.check_for_exceptions()
         if isinstance(result, commands.Basic.Ack):
             return True
         return False
+
+    def _wait_for_confirm(self, confirm_uuid: str) -> Any:
+        """Wait for the confirmation of the last published message.
+
+            Confirmations of earlier messages, e.g. of a publish that timed
+            out, are discarded.
+
+        :param str confirm_uuid: Rpc Identifier.
+
+        :return: Basic.Ack or Basic.Nack frame
+        """
+        publish_seq = self._channel._publish_seq
+        while True:
+            result: Any = self._channel.rpc.get_request(
+                confirm_uuid, raw=True, multiple=True,
+            )
+            if publish_seq is None or not result.delivery_tag:
+                break
+            if result.delivery_tag >= publish_seq:
+                break
+            LOGGER.debug('Discarding late confirmation of message %d',
+                         result.delivery_tag)
+        self._channel.rpc.remove(confirm_uuid)
+        return result
 
     def _create_content_body(self, body: bytes) -> Iterable[pamqp_body.ContentBody]:
         """Split body based on the maximum frame size.

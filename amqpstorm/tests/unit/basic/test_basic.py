@@ -224,6 +224,75 @@ class BasicTests(TestFramework):
         self.assertFalse(basic.publish(body=self.message,
                                        routing_key='travis-ci'))
 
+    def test_basic_publish_discards_confirms_of_earlier_messages(self):
+        """A late ack must not confirm the next message."""
+        frames = {
+            1: [],
+            2: [commands.Basic.Ack(delivery_tag=1),
+                commands.Basic.Nack(delivery_tag=2)],
+            3: [commands.Basic.Ack(delivery_tag=3)],
+        }
+        published = []
+
+        def on_write(_, frames_out):
+            if isinstance(frames_out, commands.Confirm.Select):
+                channel.rpc.on_frame(commands.Confirm.SelectOk())
+                return
+            published.append(frames_out)
+            for frame in frames[len(published)]:
+                channel.rpc.on_frame(frame)
+
+        connection = FakeConnection(on_write=on_write)
+        channel = Channel(9, connection, 0.05)
+        channel.set_state(Channel.OPEN)
+        channel.confirm_deliveries()
+
+        self.assertRaises(AMQPChannelError, channel.basic.publish, 'a', 'q')
+        self.assertFalse(channel.basic.publish('b', 'q'))
+        self.assertTrue(channel.basic.publish('c', 'q'))
+        self.assertFalse(channel.rpc._response)
+
+    def test_basic_publish_confirms_only_count_sent_messages(self):
+        published = []
+
+        def on_write(_, frames_out):
+            if isinstance(frames_out, commands.Confirm.Select):
+                channel.rpc.on_frame(commands.Confirm.SelectOk())
+                return
+            published.append(frames_out)
+            channel.rpc.on_frame(
+                commands.Basic.Ack(delivery_tag=len(published))
+            )
+
+        connection = FakeConnection(on_write=on_write)
+        channel = Channel(9, connection, 0.05)
+        channel.set_state(Channel.OPEN)
+        channel.confirm_deliveries()
+
+        # Raised before anything is written to the socket.
+        channel.exceptions.append(AMQPChannelError('error'))
+        self.assertRaises(AMQPChannelError, channel.basic.publish, 'a', 'q')
+        self.assertTrue(channel.basic.publish('b', 'q'))
+
+        # The broker keeps counting when confirm.select is sent again.
+        channel.confirm_deliveries()
+        self.assertTrue(channel.basic.publish('c', 'q'))
+        self.assertEqual(channel._publish_seq, 2)
+
+    def test_basic_publish_accepts_confirm_without_delivery_tag(self):
+        def on_write(_, frames_out):
+            if isinstance(frames_out, commands.Confirm.Select):
+                channel.rpc.on_frame(commands.Confirm.SelectOk())
+                return
+            channel.rpc.on_frame(commands.Basic.Ack())
+
+        connection = FakeConnection(on_write=on_write)
+        channel = Channel(9, connection, 0.05)
+        channel.set_state(Channel.OPEN)
+        channel.confirm_deliveries()
+
+        self.assertTrue(channel.basic.publish('a', 'q'))
+
     def test_basic_create_content_body(self):
         basic = Basic(None)
 

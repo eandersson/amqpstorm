@@ -63,6 +63,7 @@ class Channel(BaseChannel):
         self.rpc = Rpc(self, timeout=rpc_timeout)
         self._consumer_callbacks: dict[str, Any] = {}
         self._confirming_deliveries = False
+        self._publish_seq: int | None = None
         self._connection = connection
         self._inbound: collections.deque[Any] = collections.deque()
         self._basic = Basic(self, connection.max_frame_size)
@@ -339,7 +340,11 @@ class Channel(BaseChannel):
         """
         self._confirming_deliveries = True
         confirm_frame = commands.Confirm.Select()
-        return self.rpc_request(confirm_frame)
+        with self.rpc.lock:
+            result = self._rpc_request(confirm_frame)
+            if self._publish_seq is None:
+                self._publish_seq = 0
+        return result
 
     @property
     def confirming_deliveries(self) -> bool:
@@ -386,6 +391,7 @@ class Channel(BaseChannel):
         self._inbound = collections.deque()
         self._exceptions: list[Exception] = []
         self._confirming_deliveries = False
+        self._publish_seq = None
         self._user_closed = False
         self.set_state(self.OPENING)
         self.rpc_request(commands.Channel.Open())
@@ -430,11 +436,23 @@ class Channel(BaseChannel):
         :rtype: dict
         """
         with self.rpc.lock:
-            uuid = self.rpc.register_request(frame_out.valid_responses)
-            self._connection.write_frame(self.channel_id, frame_out)
-            return self.rpc.get_request(
-                uuid, connection_adapter=connection_adapter
-            )
+            return self._rpc_request(frame_out, connection_adapter)
+
+    def _rpc_request(
+        self,
+        frame_out: Frame,
+        connection_adapter: Any = None,
+    ) -> Any:
+        """Perform a RPC Request. The caller must hold the RPC lock.
+
+        :param specification.Frame frame_out: Amqp frame.
+        :rtype: dict
+        """
+        uuid = self.rpc.register_request(frame_out.valid_responses)
+        self._connection.write_frame(self.channel_id, frame_out)
+        return self.rpc.get_request(
+            uuid, connection_adapter=connection_adapter
+        )
 
     def start_consuming(
         self, to_tuple: bool = False, auto_decode: bool = True,
