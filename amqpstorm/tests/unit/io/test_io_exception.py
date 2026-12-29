@@ -1,5 +1,6 @@
 import select
 import socket
+from errno import EAGAIN
 from errno import EINTR
 from errno import EWOULDBLOCK
 
@@ -129,6 +130,28 @@ class IOExceptionTests(TestFramework):
 
         self.assertTrue(self.raised)
         self.assertFalse(io._exceptions)
+
+    def test_io_send_gives_up_when_connection_is_dead(self):
+        connection = FakeConnection()
+        for error in (socket.timeout(), BlockingIOError(EAGAIN, 'again')):
+            io = IO(connection.parameters)
+            calls = []
+
+            def on_send(_):
+                calls.append(1)
+                if len(calls) == 3:
+                    # E.g. reported by the heartbeat checker.
+                    io._exceptions.append(AMQPConnectionError('dead'))
+                if len(calls) > 3:
+                    return 1
+                raise error
+
+            io.socket = mock.Mock(name='socket', spec=socket.socket)
+            io.socket.send.side_effect = on_send
+            io.write_to_socket(self.message.encode('utf-8'))
+
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(len(io._exceptions), 1)
 
     def test_io_simple_send_with_io_error(self):
         connection = FakeConnection()

@@ -1,3 +1,4 @@
+import threading
 import time
 
 from amqpstorm.exception import AMQPConnectionError
@@ -173,6 +174,44 @@ class HeartbeatTests(TestFramework):
         self.assertFalse(heartbeat._running.is_set())
 
         heartbeat.stop()
+
+    def test_heartbeat_detects_dead_connection_when_send_is_blocked(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        sends = []
+
+        def blocked_send():
+            sends.append(1)
+            release.wait(10)
+
+        heartbeat = Heartbeat(0.04, send_heartbeat_impl=blocked_send)
+        exceptions = []
+        self.assertTrue(heartbeat.start(exceptions))
+        self.addCleanup(heartbeat.stop)
+
+        deadline = time.monotonic() + 5
+        while not exceptions and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        self.assertEqual(len(exceptions), 1)
+        self.assertEqual(len(sends), 1)
+
+    def test_heartbeat_does_not_count_as_write(self):
+        self.beats = 0
+
+        def send_heartbeat():
+            self.beats += 1
+            heartbeat.register_write()
+
+        heartbeat = Heartbeat(60, send_heartbeat_impl=send_heartbeat)
+        heartbeat._running.set()
+        self.addCleanup(heartbeat.stop)
+
+        for _ in range(4):
+            heartbeat.register_read()
+            self.assertTrue(heartbeat._check_for_life_signs())
+
+        self.assertEqual(self.beats, 4)
 
     def test_heartbeat_raise_when_check_for_life_when_exceptions_not_set(self):
         heartbeat = Heartbeat(60, fake_function)
