@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import logging
+import struct
 import threading
 import time
 from types import TracebackType
 from typing import TYPE_CHECKING
 from typing import Any
 
+from pamqp import commands
+from pamqp import constants
 from pamqp import exceptions as pamqp_exception
 from pamqp import frame as pamqp_frame
 from pamqp import header as pamqp_header
@@ -29,6 +32,10 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
+# Timestamps can raise OSError or OverflowError, depending on the platform.
+UNDECODABLE_ERRORS = (
+    pamqp_exception.UnmarshalingException, OSError, OverflowError
+)
 DEFAULT_HEARTBEAT_TIMEOUT = 60
 DEFAULT_SOCKET_TIMEOUT = 10
 DEFAULT_VIRTUAL_HOST = '/'
@@ -308,6 +315,10 @@ class Connection(Stateful):
             pamqp_frame.marshal(single_frame, channel_id)
             for single_frame in frames_out
         )
+        channel = self._channels.get(channel_id)
+        if channel and channel.confirming_deliveries and any(frame.name == 'Basic.Publish' for frame in frames_out):
+            # Not earlier, as a message that cannot be serialized is never sent, nor confirmed.
+            channel._unconfirmed = True
         self.heartbeat.register_write()
         self._io.write_to_socket(data_out)
 
@@ -320,8 +331,8 @@ class Connection(Stateful):
             channels = list(self._channels.values())
             self._channels.clear()
             for channel in channels:
-                if self.exceptions and not self._user_closed:
-                    channel.exceptions.append(self.exceptions[0])
+                if self.exceptions and not self._user_closed and not channel.is_closed:
+                    channel._set_close_reason(self.exceptions[0])
                 channel._finalize_close()
 
     def _get_next_available_channel_id(self) -> int:
@@ -357,19 +368,76 @@ class Connection(Stateful):
 
         :return: data_in, channel_id, frame
         """
-        if not data_in:
+        if len(data_in) <= constants.FRAME_HEADER_SIZE:
             return data_in, None, None
         try:
             byte_count, channel_id, frame_in = pamqp_frame.unmarshal(data_in)
             return data_in[byte_count:], channel_id, frame_in
-        except pamqp_exception.UnmarshalingException:
-            pass
-        except pamqp_exception.AMQPFrameError as why:
-            LOGGER.error('AMQPFrameError: %r', why, exc_info=True)
-        except ValueError as why:
-            LOGGER.error(why, exc_info=True)
-            self.exceptions.append(AMQPConnectionError(why))
-        return data_in, None, None
+        except UNDECODABLE_ERRORS as why:
+            frame_type, channel_id, size = pamqp_frame.frame_parts(data_in)
+            end = constants.FRAME_HEADER_SIZE + (size or 0)
+            if len(data_in) <= end:
+                # Wait for the rest of the frame.
+                return data_in, None, None
+            payload = data_in[constants.FRAME_HEADER_SIZE:end]
+            frame_in = self._recover_frame(frame_type, payload)
+            if frame_in is None or data_in[end] != constants.FRAME_END:
+                # The inbound thread closes the connection on any error.
+                raise
+            LOGGER.error(
+                '[Channel%d] Dropped message properties, or a routing key, '
+                'that could not be decoded: %s', channel_id, why
+            )
+            return data_in[end + 1:], channel_id, frame_in
+
+    @staticmethod
+    def _recover_frame(frame_type: int, payload: bytes) -> Any:
+        """Decode a message frame without its properties, or routing key.
+
+            Any publisher can send values that pamqp is unable to decode. The
+            message is delivered without them, so that the consumer can still
+            acknowledge or reject it.
+
+        :param frame_type: Type of frame
+        :param payload: Frame without its header and end
+
+        :return: The frame, or None if it could not be recovered.
+        """
+        if frame_type == constants.FRAME_HEADER:
+            class_id, weight, body_size = struct.unpack_from('>HHQ', payload)
+            flags_end = 13
+            while payload[flags_end] & 1:
+                # The last bit is set when there are more property flags.
+                flags_end += 2
+            if class_id != commands.Basic.frame_id or weight:
+                return None
+            return pamqp_header.ContentHeader(body_size=body_size)
+        if frame_type != constants.FRAME_METHOD:
+            return None
+
+        method = int.from_bytes(payload[:4])
+        frame_in: Any
+        if method == commands.Basic.Deliver.index:
+            tag_end = 5 + payload[4]
+            frame_in = commands.Basic.Deliver(payload[5:tag_end].decode())
+            payload = payload[tag_end:]
+        elif method == commands.Basic.GetOk.index:
+            message_count = int.from_bytes(payload[-4:])
+            frame_in = commands.Basic.GetOk(message_count=message_count)
+            payload = payload[4:-4]
+        else:
+            return None
+
+        # Delivery tag, redelivered, exchange, and the invalid routing key.
+        delivery_tag, redelivered, size = struct.unpack_from('>QBB', payload)
+        exchange, routing_key = payload[10:10 + size], payload[10 + size:]
+        if len(routing_key) != routing_key[0] + 1:
+            return None
+        frame_in.delivery_tag = delivery_tag
+        frame_in.redelivered = bool(redelivered)
+        frame_in.exchange = exchange.decode()
+        frame_in.routing_key = ''
+        return frame_in
 
     def _read_buffer(self, data_in: bytes) -> bytes:
         """Process the socket buffer, and direct the data to the appropriate

@@ -1,6 +1,8 @@
 from pamqp import commands
 
 from amqpstorm.channel import Channel
+from amqpstorm.exception import AMQPChannelError
+from amqpstorm.exception import AMQPMessageError
 from amqpstorm.tests.utility import FakeConnection
 from amqpstorm.tests.utility import TestFramework
 from amqpstorm.tx import Tx
@@ -132,3 +134,27 @@ class TxTests(TestFramework):
         self.assertFalse(tx._tx_active)
         self.assertEqual(self.get_last_log(),
                          'Leaving Transaction on exception: error')
+
+    def test_tx_raises_returned_message_after_the_request(self):
+        for name, response in (
+            ('select', commands.Tx.SelectOk),
+            ('commit', commands.Tx.CommitOk),
+            ('rollback', commands.Tx.RollbackOk),
+        ):
+            with self.subTest(name):
+                connection = FakeConnection()
+                channel = Channel(1, connection, 0.01)
+                connection.on_write = lambda *_: channel.on_frame(response())
+                channel.set_state(Channel.OPEN)
+                channel.on_frame(commands.Basic.Return())
+
+                self.assertRaises(AMQPMessageError, getattr(channel.tx, name))
+                self.assertEqual(len(connection.frames_out), 1)
+                self.assertFalse(channel.exceptions)
+
+    def test_tx_does_not_write_when_channel_is_closed(self):
+        connection = FakeConnection()
+        channel = Channel(1, connection, 0.01)
+
+        self.assertRaises(AMQPChannelError, channel.tx.rollback)
+        self.assertFalse(connection.frames_out)

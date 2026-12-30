@@ -24,6 +24,7 @@ class Rpc:
 
     def __init__(self, default_adapter: Any, timeout: float = 360) -> None:
         self._lock = threading.Lock()
+        self._response_lock = threading.Lock()
         self._default_connection_adapter = default_adapter
         self._timeout = timeout
         self._response: dict[str, collections.deque[Frame]] = {}
@@ -42,10 +43,11 @@ class Rpc:
         uuid = self._request.get(frame_in.name)
         if uuid is None:
             return False
-        response = self._response.get(uuid)
-        if response is None:
-            return False
-        response.append(frame_in)
+        with self._response_lock:
+            response = self._response.get(uuid)
+            if response is None:
+                return False
+            response.append(frame_in)
         return True
 
     def register_request(self, valid_responses: list[str]) -> str:
@@ -141,11 +143,16 @@ class Rpc:
         :param obj connection_adapter: Provide custom connection adapter.
         :return:
         """
+        # A channel should not raise returned messages while waiting.
+        check_adapter = getattr(connection_adapter, 'check_if_closed', None) or connection_adapter.check_for_errors
         start_time = time.monotonic()
         while not self._response[uuid]:
-            connection_adapter.check_for_errors()
+            check_adapter()
             if time.monotonic() - start_time > self._timeout:
-                self._raise_rpc_timeout_error(uuid)
+                with self._response_lock:
+                    # The response may have arrived just now.
+                    if not self._response[uuid]:
+                        self._raise_rpc_timeout_error(uuid)
             time.sleep(IDLE_WAIT)
 
     def _raise_rpc_timeout_error(self, uuid: str) -> None:

@@ -1,16 +1,21 @@
+import datetime
 import socket
+import struct
 import threading
-
 from unittest import mock
-from pamqp import exceptions as pamqp_exception
-from pamqp import frame as pamqp_frame
+
+from pamqp import body as pamqp_body
 from pamqp import commands
+from pamqp import frame as pamqp_frame
+from pamqp import header as pamqp_header
+from pamqp import heartbeat as pamqp_heartbeat
 from pamqp.commands import Basic as spec_basic
 
 from amqpstorm import Channel
 from amqpstorm import Connection
 from amqpstorm import compatibility
 from amqpstorm.base import MAX_CHANNELS
+from amqpstorm.exception import AMQPChannelError
 from amqpstorm.exception import AMQPConnectionError
 from amqpstorm.io import IO
 from amqpstorm.tests.utility import TestFramework
@@ -161,101 +166,145 @@ class ConnectionTests(TestFramework):
 
     def test_connection_handle_amqp_frame_none_returns_none(self):
         connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
-        result = connection._handle_amqp_frame('')
+        result = connection._handle_amqp_frame(b'')
 
-        self.assertEqual(result[0], '')
+        self.assertEqual(result[0], b'')
         self.assertIsNone(result[1])
         self.assertIsNone(result[2])
 
-    def test_connection_handle_amqp_frame_error(self):
+    @staticmethod
+    def _marshal_invalid_utf8(*frames):
+        """Marshal frames, with any 'XX' replaced by invalid utf-8."""
+        payload = b''.join(pamqp_frame.marshal(frame, 1) for frame in frames)
+        return payload.replace(b'\x02XX', b'\x02\xff\xfe')
+
+    def test_connection_undecodable_properties_are_dropped(self):
+        connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
+        timestamp = datetime.datetime(2020, 1, 1, tzinfo=datetime.UTC)
+        packed_timestamp = struct.pack('>Q', int(timestamp.timestamp()))
+        nested_headers = {}
+        for _ in range(200):
+            nested_headers = {'travis-ci': nested_headers}
+
+        for properties in ({'content_type': 'XX', 'message_id': 'travis-ci'},
+                           {'headers': {'XX': 1}},
+                           {'headers': nested_headers},
+                           {'timestamp': timestamp}):
+            with self.subTest(property_names=list(properties)):
+                payload = self._marshal_invalid_utf8(pamqp_header.ContentHeader(
+                    body_size=9,
+                    properties=commands.Basic.Properties(**properties)))
+                payload = payload.replace(packed_timestamp, b'\xff' * 8)
+
+                data_in, channel_id, frame_in = (
+                    connection._handle_amqp_frame(payload + b'next'))
+
+                self.assertEqual(data_in, b'next')
+                self.assertEqual(channel_id, 1)
+                self.assertEqual(frame_in.body_size, 9)
+                self.assertEqual(frame_in.properties,
+                                 commands.Basic.Properties())
+                self.assertIn('[Channel1] Dropped message properties',
+                              self.get_last_log())
+
+    def test_connection_unexpected_decode_error_drops_properties(self):
+        """Windows raises OSError when a timestamp is out of range."""
+        connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
+        payload = pamqp_frame.marshal(
+            pamqp_header.ContentHeader(body_size=9), 1)
+
+        with mock.patch.object(pamqp_frame, 'unmarshal', side_effect=OSError):
+            _, _, frame_in = connection._handle_amqp_frame(payload)
+
+        self.assertEqual(frame_in.body_size, 9)
+        self.assertIn('[Channel1] Dropped message properties',
+                      self.get_last_log())
+
+    def test_connection_undecodable_routing_key_is_dropped(self):
         connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
 
-        def throw_error(*_):
-            raise pamqp_exception.AMQPFrameError()
+        for frame in (commands.Basic.Deliver('tag', 1, True, 'travis', 'XX'),
+                      commands.Basic.GetOk(1, True, 'travis', 'XX', 300)):
+            with self.subTest(frame.name):
+                payload = self._marshal_invalid_utf8(frame)
 
-        restore_func = pamqp_frame.unmarshal
-        try:
-            pamqp_frame.unmarshal = throw_error
+                data_in, channel_id, frame_in = (
+                    connection._handle_amqp_frame(payload + b'next'))
 
-            result = connection._handle_amqp_frame('travis-ci')
+                self.assertEqual(data_in, b'next')
+                self.assertEqual(channel_id, 1)
+                self.assertEqual(dict(frame_in),
+                                 {**dict(frame), 'routing_key': ''})
+                self.assertIn('[Channel1] Dropped message properties',
+                              self.get_last_log())
 
-            self.assertEqual(result[0], 'travis-ci')
-            self.assertIsNone(result[1])
-            self.assertIsNone(result[2])
-        finally:
-            pamqp_frame.unmarshal = restore_func
+    def test_connection_read_buffer_split_at_any_byte(self):
+        self.disable_logging_validation()
+        payload = pamqp_frame.marshal(pamqp_heartbeat.Heartbeat(), 0)
+        payload += self._marshal_invalid_utf8(
+            commands.Basic.Deliver('tag', 1, routing_key='XX'),
+            pamqp_header.ContentHeader(
+                body_size=9, properties=commands.Basic.Properties('XX')),
+            pamqp_body.ContentBody(b'travis-ci'))
 
-        self.assertEqual(self.get_last_log(),
-                         'AMQPFrameError: AMQPFrameError()')
+        for split in range(1, len(payload)):
+            with self.subTest(split=split):
+                connection = Connection('127.0.0.1', 'guest', 'guest',
+                                        lazy=True)
+                connection.set_state(connection.OPEN)
+                channel = connection._channels[1] = mock.Mock(spec=Channel)
 
-    def test_connection_handle_unicode_error(self):
-        """This test covers an unlikely issue triggered by network corruption.
+                data_in = connection._read_buffer(payload[:split])
+                data_in = connection._read_buffer(data_in + payload[split:])
 
-            pamqp.decode._maybe_utf8 raises:
-                UnicodeDecodeError: 'utf8' codec can't
-                decode byte 0xc5 in position 1: invalid continuation byte
+                self.assertEqual(data_in, b'')
+                self.assertEqual(
+                    [call.args[0].name for call in
+                     channel.on_frame.call_args_list],
+                    ['Basic.Deliver', 'ContentHeader', 'ContentBody'])
 
-            The goal here is not to fix issues caused by network corruption,
-            but rather to make sure that the exceptions raised when
-            connections do fail are always predictable.
+    def test_connection_malformed_frame_raises(self):
+        def get_payload(frame):
+            return self._marshal_invalid_utf8(frame)[7:-1]
 
-            Fail fast and reliably!
+        def marshal(frame_type, payload, frame_end=b'\xce'):
+            header = struct.pack('>BHI', frame_type, 1, len(payload))
+            return header + payload + frame_end
 
-        :return:
-        """
+        connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
+        header = get_payload(pamqp_header.ContentHeader())
+        bad_header = get_payload(pamqp_header.ContentHeader(
+            properties=commands.Basic.Properties(content_type='XX')))
+        deliver = get_payload(commands.Basic.Deliver('tag', 1, False, '', 'XX'))
+        get_ok = get_payload(commands.Basic.GetOk(1, False, '', 'XX', 300))
+        bad_tag = get_payload(commands.Basic.Deliver('XX', 1, False, '', 'key'))
+        frames = {
+            'unknown frame type': marshal(9, deliver),
+            'unknown method': marshal(1, b'\xff' * 4),
+            'empty body': marshal(3, b''),
+            'truncated content header': marshal(2, header[:-1]),
+            'truncated property flags': marshal(2, header[:-1] + b'\x01'),
+            'invalid content header class': marshal(2, b'\x00\x0a' + bad_header[2:]),
+            'invalid content header weight': marshal(2, bad_header[:3] + b'\x01' + bad_header[4:]),
+            'truncated deliver': marshal(1, deliver[:8]),
+            'truncated routing key': marshal(1, deliver[:-1]),
+            'missing message count': marshal(1, get_ok[:-4]),
+            'invalid consumer tag': marshal(1, bad_tag),
+            'invalid frame end': marshal(1, deliver, b'\x00'),
+        }
+        for name, payload in frames.items():
+            with self.subTest(name):
+                self.assertRaises(Exception, connection._read_buffer, payload)
+
+    def test_connection_protocol_header_is_not_buffered(self):
         connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
 
-        def throw_error(_):
-            raise UnicodeDecodeError(str(), bytes(), 1, 1, str())
+        data_in, channel_id, frame_in = connection._handle_amqp_frame(
+            b'AMQP\x00\x00\x09\x01')
 
-        restore_func = pamqp_frame.unmarshal
-        try:
-            pamqp_frame.unmarshal = throw_error
-
-            result = connection._handle_amqp_frame('travis-ci')
-
-            self.assertEqual(result[0], 'travis-ci')
-            self.assertIsNone(result[1])
-            self.assertIsNone(result[2])
-        finally:
-            pamqp_frame.unmarshal = restore_func
-
-        self.assertEqual(self.get_last_log(),
-                         "'' codec can't decode bytes in position 1-0: ")
-
-    def test_connection_handle_value_error(self):
-        """This test covers an unlikely issue triggered by network corruption.
-
-            pamqp.decode._embedded_value raises:
-                ValueError: Unknown type: b'\x13'
-
-            The goal here is not to fix issues caused by network corruption,
-            but rather to make sure that the exceptions raised when
-            connections do fail are always predictable.
-
-            Fail fast and reliably!
-
-        :return:
-        """
-        connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
-
-        def throw_error(_):
-            raise ValueError("Unknown type: b'\x13'")
-
-        restore_func = pamqp_frame.unmarshal
-        try:
-            pamqp_frame.unmarshal = throw_error
-
-            result = connection._handle_amqp_frame('travis-ci')
-
-            self.assertEqual(result[0], 'travis-ci')
-            self.assertIsNone(result[1])
-            self.assertIsNone(result[2])
-        finally:
-            pamqp_frame.unmarshal = restore_func
-
-        self.assertEqual(self.get_last_log(),
-                         "Unknown type: b'\x13'")
+        self.assertEqual(data_in, b'')
+        self.assertEqual(channel_id, 0)
+        self.assertIsInstance(frame_in, pamqp_header.ProtocolHeader)
 
     def test_connection_wait_for_connection(self):
         connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
@@ -473,6 +522,18 @@ class ConnectionTests(TestFramework):
         self.assertTrue(channel_3.is_closed)
 
         self.assertFalse(connection._channels)
+
+    def test_connection_close_channels_keeps_the_original_reason(self):
+        connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)
+        channel = Channel(1, connection, 360)
+        connection._channels[1] = channel
+        connection.exceptions.append(AMQPConnectionError('travis-ci'))
+
+        channel.on_frame(commands.Channel.Close(404, 'not found'))
+        connection._close_remaining_channels()
+
+        self.assertRaisesRegex(AMQPChannelError, 'not found',
+                               channel.check_for_exceptions)
 
     def test_connection_closed_on_exception(self):
         connection = Connection('127.0.0.1', 'guest', 'guest', lazy=True)

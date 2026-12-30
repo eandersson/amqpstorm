@@ -1,6 +1,7 @@
 import collections
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from unittest import mock
 
@@ -183,6 +184,28 @@ class RpcTests(TestFramework):
             rpc.get_request, uuid
         )
 
+    def test_rpc_response_arrives_during_the_timeout(self):
+        request_found = threading.Event()
+
+        class Responses(dict):
+            def get(self, *args):
+                response = super().get(*args)
+                # The request times out before the response is added.
+                request_found.set()
+                time.sleep(0.05)
+                return response
+
+        rpc = Rpc(FakeConnection(), timeout=-1)
+        rpc._response = Responses()
+        uuid = rpc.register_request(['travis-ci'])
+        frame = FakePayload(name='travis-ci')
+
+        with ThreadPoolExecutor(1) as other_thread:
+            is_response = other_thread.submit(rpc.on_frame, frame)
+            request_found.wait(1)
+            self.assertIs(rpc.get_request(uuid, raw=True), frame)
+            self.assertTrue(is_response.result())
+
     def test_wait_for_request(self):
         rpc = Rpc(FakeConnection(), timeout=1)
         uuid = rpc.register_request(['travis-ci'])
@@ -197,6 +220,16 @@ class RpcTests(TestFramework):
         rpc._wait_for_request(
             uuid, connection_adapter=rpc._default_connection_adapter
         )
+
+    def test_rpc_adapter_needs_only_one_check(self):
+        for check in ('check_if_closed', 'check_for_errors'):
+            with self.subTest(check=check):
+                adapter = mock.Mock(spec=[check])
+                getattr(adapter, check).side_effect = AMQPChannelError('travis-ci')
+                rpc = Rpc(adapter)
+                uuid = rpc.register_request(['travis-ci'])
+
+                self.assertRaisesRegex(AMQPChannelError, 'travis-ci', rpc.get_request, uuid)
 
     def test_with_for_request_with_custom_adapter(self):
         class Adapter(object):

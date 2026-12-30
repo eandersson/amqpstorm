@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
@@ -14,6 +15,7 @@ from pamqp import commands
 from amqpstorm import compatibility
 from amqpstorm.base import BaseMessage
 from amqpstorm.base import Handler
+from amqpstorm.base import IDLE_WAIT
 from amqpstorm.base import MAX_FRAME_SIZE
 from amqpstorm.exception import AMQPChannelError
 from amqpstorm.exception import AMQPInvalidArgument
@@ -240,10 +242,13 @@ class Basic(Handler):
         frames_out: list[Any] = [method_frame, header_frame]
         frames_out.extend(self._create_content_body(encoded_body))
 
-        if self._channel.confirming_deliveries:
-            with self._channel.rpc.lock:
-                return self._publish_confirm(frames_out, mandatory)
-        self._channel.write_frames(frames_out)
+        # The channel cannot be opened again, or confirms enabled, while a message is sent.
+        with self._channel._publish_lock:
+            if self._channel.confirming_deliveries:
+                self._wait_for_late_confirm()
+                with self._channel.rpc.lock:
+                    return self._publish_confirm(frames_out)
+            self._channel.write_frames(frames_out)
         return None
 
     def ack(self, delivery_tag: int = 0, multiple: bool = False) -> None:
@@ -422,6 +427,7 @@ class Basic(Handler):
 
         :rtype: Message
         """
+        self._channel.check_for_errors()
         with self._channel.rpc.lock:
             message_uuid = self._channel.rpc.register_request(
                 get_frame.valid_responses + ['ContentHeader', 'ContentBody']
@@ -447,22 +453,43 @@ class Basic(Handler):
                             properties=dict(content_header.properties),
                             auto_decode=auto_decode)
 
-    def _publish_confirm(self, frames_out: list[Any], mandatory: bool) -> bool:
+    def _publish_confirm(self, frames_out: list[Any]) -> bool:
         """Confirm that message was published successfully.
 
         :param list frames_out:
 
+        :raises AMQPMessageError: Raises if the message was returned.
+
         :rtype: bool
         """
-        confirm_uuid = self._channel.rpc.register_request(['Basic.Ack',
-                                                           'Basic.Nack'])
-        self._channel.write_frames(frames_out)
-        result = self._channel.rpc.get_request(confirm_uuid, raw=True)
-        if mandatory:
-            self._channel.check_for_exceptions()
-        if isinstance(result, commands.Basic.Ack):
-            return True
-        return False
+        rpc = self._channel.rpc
+        # A message is always returned before it is confirmed.
+        uuid = rpc.register_request(['Basic.Return', 'Basic.Ack', 'Basic.Nack'])
+        try:
+            self._channel.write_frames(frames_out)
+            result = rpc.get_request(uuid, raw=True)
+        finally:
+            rpc.remove(uuid)
+        if isinstance(result, commands.Basic.Return):
+            raise self._channel._basic_return(result)
+        return isinstance(result, commands.Basic.Ack)
+
+    def _wait_for_late_confirm(self) -> None:
+        """Wait for the confirm of a previous message that was returned or
+        timed out.
+
+            It could otherwise be mistaken for the confirm of the next message.
+
+        :raises AMQPChannelError: Raises if it is still not confirmed.
+
+        :return:
+        """
+        start_time = time.monotonic()
+        while self._channel._unconfirmed:
+            self._channel.check_if_closed()
+            if time.monotonic() - start_time > self._channel.rpc._timeout:
+                raise AMQPChannelError('message not sent, as the previous message is still not confirmed')
+            time.sleep(IDLE_WAIT)
 
     def _create_content_body(self, body: bytes) -> Iterable[pamqp_body.ContentBody]:
         """Split body based on the maximum frame size.

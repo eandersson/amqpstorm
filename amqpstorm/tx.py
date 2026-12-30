@@ -11,6 +11,8 @@ from pamqp import commands
 from amqpstorm.base import Handler
 
 if TYPE_CHECKING:
+    from pamqp.base import Frame
+
     from amqpstorm.channel import Channel
 
 LOGGER = logging.getLogger(__name__)
@@ -60,7 +62,7 @@ class Tx(Handler):
         :return:
         """
         self._tx_active = True
-        return self._channel.rpc_request(commands.Tx.Select())
+        return self._tx_request(commands.Tx.Select())
 
     def commit(self) -> dict[str, Any] | None:
         """Commit the current transaction.
@@ -74,7 +76,7 @@ class Tx(Handler):
         :return:
         """
         self._tx_active = False
-        return self._channel.rpc_request(commands.Tx.Commit())
+        return self._tx_request(commands.Tx.Commit())
 
     def rollback(self) -> dict[str, Any] | None:
         """Abandon the current transaction.
@@ -91,4 +93,20 @@ class Tx(Handler):
         :return:
         """
         self._tx_active = False
-        return self._channel.rpc_request(commands.Tx.Rollback())
+        return self._tx_request(commands.Tx.Rollback())
+
+    def _tx_request(self, frame_out: Frame) -> dict[str, Any] | None:
+        """Perform a RPC request, and then raise any returned message.
+
+            Raising it before the request would leave the transaction open,
+            and its messages would be part of the next commit.
+
+        :param specification.Frame frame_out: Amqp frame.
+
+        :return:
+        """
+        result = self._channel.rpc_request(
+            frame_out, connection_adapter=self._channel
+        )
+        self._channel.check_for_exceptions()
+        return result

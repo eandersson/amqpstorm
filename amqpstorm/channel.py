@@ -61,6 +61,7 @@ class Channel(BaseChannel):
         super().__init__(channel_id)
         self.lock = threading.Lock()
         self.rpc = Rpc(self, timeout=rpc_timeout)
+        self._publish_lock = threading.RLock()  # A signal handler may publish as well.
         self._consumer_callbacks: dict[str, Any] = {}
         self._confirming_deliveries = False
         self._connection = connection
@@ -70,6 +71,9 @@ class Channel(BaseChannel):
         self._tx = Tx(self)
         self._queue = Queue(self)
         self._user_closed: bool = False
+        self._skip_content: bool = False
+        self._unconfirmed: bool = False
+        self._close_reason: Exception | None = None
 
     def __enter__(self) -> Channel:
         return self
@@ -289,6 +293,13 @@ class Channel(BaseChannel):
             self._finalize_close()
         LOGGER.debug('Channel #%d Closed', self.channel_id)
 
+    def _set_close_reason(self, reason: Exception) -> None:
+        """Unlike a returned message, this is raised until the channel is
+        opened again.
+        """
+        self._close_reason = reason
+        self.exceptions.append(reason)
+
     def _finalize_close(self) -> None:
         self.set_state(self.CLOSED)
         self.remove_consumer_tag()
@@ -303,15 +314,28 @@ class Channel(BaseChannel):
                                      encountered an error.
         :return:
         """
+        self.check_if_closed()
+        self.check_for_exceptions()
+
+    def check_if_closed(self) -> None:
+        """Check if the connection or channel has been closed.
+
+            Unlike check_for_errors, this does not raise returned messages, as
+            they should not interrupt an acknowledgement or a pending response.
+
+        :raises AMQPChannelError: Raises if the channel has been closed.
+        :raises AMQPConnectionError: Raises if the connection has been closed.
+
+        :return:
+        """
         try:
             self._connection.check_for_errors()
         except AMQPConnectionError:
             self.set_state(self.CLOSED)
             raise
 
-        self.check_for_exceptions()
-
         if self.is_closed:
+            self.check_for_exceptions()
             raise AMQPChannelError('channel closed')
 
     def check_for_exceptions(self) -> None:
@@ -321,11 +345,14 @@ class Channel(BaseChannel):
 
         :return:
         """
-        if self.exceptions:
-            exception = self.exceptions[0]
-            if self.is_open:
-                self.exceptions.pop(0)
-            raise exception
+        error = None if self.is_open else self._close_reason
+        if not error and self.exceptions:
+            try:
+                error = self.exceptions.pop(0) if self.is_open else self.exceptions[0]
+            except IndexError:
+                pass  # Another thread was faster.
+        if error:
+            raise error
 
     def confirm_deliveries(self) -> dict[str, Any]:
         """Set the channel to confirm that each message has been
@@ -337,9 +364,12 @@ class Channel(BaseChannel):
 
         :return:
         """
-        self._confirming_deliveries = True
         confirm_frame = commands.Confirm.Select()
-        return self.rpc_request(confirm_frame)
+        with self._publish_lock:
+            self._confirming_deliveries = True
+            result = self.rpc_request(confirm_frame, connection_adapter=self)
+        self.check_for_exceptions()
+        return result
 
     @property
     def confirming_deliveries(self) -> bool:
@@ -355,7 +385,18 @@ class Channel(BaseChannel):
         :param pamqp.Frame frame_in: Amqp frame.
         :return:
         """
-        if self.rpc.on_frame(frame_in):
+        if frame_in.name not in ('ContentHeader', 'ContentBody'):
+            # Content frames belong to the method frame that came before them.
+            self._skip_content = frame_in.name == 'Basic.Return'
+        elif self._skip_content:
+            return
+
+        is_response = self.rpc.on_frame(frame_in)
+        if frame_in.name in ('Basic.Ack', 'Basic.Nack'):
+            # Not earlier, as the next message could receive this confirm.
+            self._unconfirmed = False
+            return
+        if is_response:
             return
 
         if frame_in.name in CONTENT_FRAME:
@@ -367,7 +408,7 @@ class Channel(BaseChannel):
         elif frame_in.name == 'Basic.ConsumeOk':
             self.add_consumer_tag(frame_in['consumer_tag'])
         elif frame_in.name == 'Basic.Return':
-            self._basic_return(frame_in)
+            self.exceptions.append(self._basic_return(frame_in))
         elif frame_in.name == 'Channel.Close':
             self._close_channel(frame_in)
         elif frame_in.name == 'Channel.Flow':
@@ -383,13 +424,16 @@ class Channel(BaseChannel):
 
         :return:
         """
-        self._inbound = collections.deque()
-        self._exceptions: list[Exception] = []
-        self._confirming_deliveries = False
-        self._user_closed = False
-        self.set_state(self.OPENING)
-        self.rpc_request(commands.Channel.Open())
-        self.set_state(self.OPEN)
+        with self._publish_lock:
+            self._inbound = collections.deque()
+            self._exceptions: list[Exception] = []
+            self._confirming_deliveries = False
+            self._unconfirmed = False
+            self._close_reason = None
+            self._user_closed = False
+            self.set_state(self.OPENING)
+            self.rpc_request(commands.Channel.Open())
+            self.set_state(self.OPEN)
 
     def process_data_events(
         self, to_tuple: bool = False, auto_decode: bool = True,
@@ -430,6 +474,9 @@ class Channel(BaseChannel):
         :rtype: dict
         """
         with self.rpc.lock:
+            self.check_if_closed()
+            if not connection_adapter:
+                self.check_for_exceptions()
             uuid = self.rpc.register_request(frame_out.valid_responses)
             self._connection.write_frame(self.channel_id, frame_out)
             return self.rpc.get_request(
@@ -483,7 +530,7 @@ class Channel(BaseChannel):
 
         :return:
         """
-        self.check_for_errors()
+        self.check_if_closed()
         self._connection.write_frame(self.channel_id, frame_out)
 
     def write_frames(self, frames_out: list[Frame]) -> None:
@@ -509,12 +556,13 @@ class Channel(BaseChannel):
         )
         self.remove_consumer_tag(frame_in.consumer_tag)
 
-    def _basic_return(self, frame_in: Any) -> None:
-        """Handle a Basic Return Frame and treat it as an error.
+    @staticmethod
+    def _basic_return(frame_in: Any) -> AMQPMessageError:
+        """Create an error from a Basic Return Frame.
 
         :param specification.Basic.Return frame_in: Amqp frame.
 
-        :return:
+        :rtype: AMQPMessageError
         """
         reply_text = try_utf8_decode(frame_in.reply_text)
         message = (
@@ -526,9 +574,7 @@ class Channel(BaseChannel):
                 frame_in.exchange
             )
         )
-        exception = AMQPMessageError(message,
-                                     reply_code=frame_in.reply_code)
-        self.exceptions.append(exception)
+        return AMQPMessageError(message, reply_code=frame_in.reply_code)
 
     def _build_message(
         self, auto_decode: bool, message_impl: type[BaseMessage],
@@ -543,6 +589,8 @@ class Channel(BaseChannel):
         inbound = self._inbound
         if inbound is None or len(inbound) < 2:
             return None
+        # Raise any returned message now, and not while handling this delivery.
+        self.check_for_exceptions()
         try:
             headers = self._build_message_headers()
             if not headers:
@@ -596,7 +644,7 @@ class Channel(BaseChannel):
         while body_len < body_size:
             inbound = self._inbound
             if not inbound:
-                self.check_for_errors()
+                self.check_if_closed()
                 time.sleep(IDLE_WAIT)
                 continue
             body_piece: Any = inbound.popleft()
@@ -619,7 +667,7 @@ class Channel(BaseChannel):
             except AMQPError:
                 pass
         reply_text = try_utf8_decode(frame_in.reply_text)
-        self.exceptions.append(AMQPChannelError(
+        self._set_close_reason(AMQPChannelError(
             f'Channel {self._channel_id} was closed by remote server: '
             f'{reply_text}',
             reply_code=frame_in.reply_code
