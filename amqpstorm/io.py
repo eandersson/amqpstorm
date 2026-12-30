@@ -245,7 +245,8 @@ class IO:
             try:
                 sock.connect(address[4])
             except OSError as why:
-                error_message = why.strerror
+                error_message = why.strerror or str(why)
+                sock.close()
                 continue
             return sock
         host = self._parameters['hostname']

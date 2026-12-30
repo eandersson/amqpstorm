@@ -140,6 +140,22 @@ class IOExceptionTests(TestFramework):
 
         self.assertTrue(io._exceptions)
 
+    def test_io_connect_timeout_is_reported_and_socket_closed(self):
+        connection = FakeConnection()
+        io = IO(connection.parameters)
+        sock = mock.Mock(name='socket', spec=socket.socket)
+        sock.connect.side_effect = socket.timeout('timed out')
+        io._create_socket = mock.Mock(return_value=sock)
+
+        self.assertRaisesRegex(
+            AMQPConnectionError,
+            'Could not connect to localhost:1234 error: timed out',
+            io._find_address_and_connect,
+            [(socket.AF_INET, None, None, None, ('127.0.0.1', 1234))]
+        )
+
+        sock.close.assert_called_once_with()
+
     def test_io_ssl_connection_without_ssl_library(self):
         compatibility.SSL_SUPPORTED = False
         try:
