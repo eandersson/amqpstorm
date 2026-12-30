@@ -195,7 +195,7 @@ class ChannelExceptionTests(TestFramework):
             reply_text='Error',
             routing_key='',
         )
-        channel._basic_return(basic_return)
+        channel.on_frame(basic_return)
 
         self.assertRaisesRegex(
             AMQPMessageError,

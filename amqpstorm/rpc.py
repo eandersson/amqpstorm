@@ -143,7 +143,7 @@ class Rpc:
         """
         start_time = time.monotonic()
         while not self._response[uuid]:
-            connection_adapter.check_for_errors()
+            connection_adapter.check_if_closed()
             if time.monotonic() - start_time > self._timeout:
                 self._raise_rpc_timeout_error(uuid)
             time.sleep(IDLE_WAIT)

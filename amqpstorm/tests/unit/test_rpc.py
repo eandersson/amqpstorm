@@ -200,7 +200,7 @@ class RpcTests(TestFramework):
 
     def test_with_for_request_with_custom_adapter(self):
         class Adapter(object):
-            def check_for_errors(self):
+            def check_if_closed(self):
                 pass
 
         rpc = Rpc(FakeConnection(), timeout=1)
@@ -217,7 +217,7 @@ class RpcTests(TestFramework):
 
     def test_with_for_request_with_custom_adapter_and_error(self):
         class Adapter(object):
-            def check_for_errors(self):
+            def check_if_closed(self):
                 raise AMQPChannelError('travis-ci')
 
         rpc = Rpc(FakeConnection(), timeout=1)

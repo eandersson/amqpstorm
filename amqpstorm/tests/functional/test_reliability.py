@@ -4,6 +4,11 @@ import sys
 import threading
 import time
 
+from pamqp import body as pamqp_body
+from pamqp import commands
+from pamqp import frame as pamqp_frame
+from pamqp import header as pamqp_header
+
 from amqpstorm import AMQPChannelError
 from amqpstorm import AMQPConnectionError
 from amqpstorm import AMQPMessageError
@@ -215,6 +220,68 @@ class ReliabilityFunctionalTests(TestFunctionalFramework):
 
         self.channel.close()
         self.connection.close()
+
+    @setup(queue=True, exchange=True)
+    def test_functional_consume_undecodable_messages(self):
+        """Verify that a message with invalid utf-8 does not stall a consumer."""
+        self.disable_logging_validation()
+        self.channel.queue.declare(self.queue_name, durable=True)
+        self.channel.exchange.declare(self.exchange_name, 'fanout',
+                                      durable=True)
+        self.channel.queue.bind(self.queue_name, self.exchange_name)
+        for routing_key, content_type in (('key', 'XX'), ('XX', 'text')):
+            frames = (
+                commands.Basic.Publish(exchange=self.exchange_name,
+                                       routing_key=routing_key),
+                pamqp_header.ContentHeader(
+                    body_size=3,
+                    properties=commands.Basic.Properties(content_type)),
+                pamqp_body.ContentBody(b'bad'),
+            )
+            payload = b''.join(pamqp_frame.marshal(frame, int(self.channel))
+                               for frame in frames)
+            self.connection._io.write_to_socket(
+                payload.replace(b'\x02XX', b'\x02\xff\xfe'))
+        self.channel.basic.publish('good', exchange=self.exchange_name,
+                                   routing_key='key')
+
+        received = []
+        with self._make_connection(heartbeat=5) as connection:
+            channel = connection.channel()
+            channel.basic.consume(queue=self.queue_name)
+            for message in channel.build_inbound_messages(
+                    break_on_empty=True, empty_timeout=2):
+                received.append((message.body, message.method['routing_key'],
+                                 message.content_type))
+                message.ack()
+
+        self.assertEqual(received, [('bad', 'key', None),
+                                    ('bad', '', 'text'),
+                                    ('good', 'key', None)])
+
+    @setup(queue=True)
+    def test_functional_reply_to_missing_queue(self):
+        """Verify that a returned reply does not stall the consumer."""
+        def on_request(message):
+            with self.assertRaises(AMQPMessageError):
+                self.channel.basic.publish('reply', message.reply_to,
+                                           mandatory=True)
+            message.ack()
+            self.channel.stop_consuming()
+
+        self.channel.confirm_deliveries()
+        self.channel.queue.declare(self.queue_name, durable=True)
+        self.channel.basic.publish('request', self.queue_name,
+                                   properties={'reply_to': 'missing-queue'})
+        self.channel.basic.consume(on_request, self.queue_name)
+
+        # Close the connection if the consumer is still running after 10s.
+        timer = threading.Timer(10, self.connection.close)
+        self.addCleanup(timer.cancel)
+        timer.start()
+        self.channel.start_consuming()
+
+        self.assertTrue(self.channel.is_open)
 
 
 class ReliabilityFunctionalTestsSelect(ReliabilityFunctionalTests):

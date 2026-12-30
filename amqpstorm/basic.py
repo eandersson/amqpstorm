@@ -242,7 +242,7 @@ class Basic(Handler):
 
         if self._channel.confirming_deliveries:
             with self._channel.rpc.lock:
-                return self._publish_confirm(frames_out, mandatory)
+                return self._publish_confirm(frames_out)
         self._channel.write_frames(frames_out)
         return None
 
@@ -422,6 +422,7 @@ class Basic(Handler):
 
         :rtype: Message
         """
+        self._channel.check_for_errors()
         with self._channel.rpc.lock:
             message_uuid = self._channel.rpc.register_request(
                 get_frame.valid_responses + ['ContentHeader', 'ContentBody']
@@ -447,22 +448,29 @@ class Basic(Handler):
                             properties=dict(content_header.properties),
                             auto_decode=auto_decode)
 
-    def _publish_confirm(self, frames_out: list[Any], mandatory: bool) -> bool:
+    def _publish_confirm(self, frames_out: list[Any]) -> bool:
         """Confirm that message was published successfully.
 
         :param list frames_out:
 
+        :raises AMQPMessageError: Raises if the message was returned.
+
         :rtype: bool
         """
-        confirm_uuid = self._channel.rpc.register_request(['Basic.Ack',
-                                                           'Basic.Nack'])
-        self._channel.write_frames(frames_out)
-        result = self._channel.rpc.get_request(confirm_uuid, raw=True)
-        if mandatory:
-            self._channel.check_for_exceptions()
-        if isinstance(result, commands.Basic.Ack):
-            return True
-        return False
+        rpc = self._channel.rpc
+        confirm_uuid = rpc.register_request(['Basic.Ack', 'Basic.Nack'])
+        return_uuid = rpc.register_request(['Basic.Return'])
+        try:
+            self._channel.write_frames(frames_out)
+            result = rpc.get_request(confirm_uuid, raw=True)
+            # A message is always returned before it is confirmed.
+            returned = rpc._get_response_frame(return_uuid)
+        finally:
+            rpc.remove(confirm_uuid)
+            rpc.remove(return_uuid)
+        if returned:
+            raise self._channel._basic_return(returned)
+        return isinstance(result, commands.Basic.Ack)
 
     def _create_content_body(self, body: bytes) -> Iterable[pamqp_body.ContentBody]:
         """Split body based on the maximum frame size.

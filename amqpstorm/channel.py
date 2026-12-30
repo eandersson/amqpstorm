@@ -70,6 +70,7 @@ class Channel(BaseChannel):
         self._tx = Tx(self)
         self._queue = Queue(self)
         self._user_closed: bool = False
+        self._skip_content: bool = False
 
     def __enter__(self) -> Channel:
         return self
@@ -303,15 +304,28 @@ class Channel(BaseChannel):
                                      encountered an error.
         :return:
         """
+        self.check_if_closed()
+        self.check_for_exceptions()
+
+    def check_if_closed(self) -> None:
+        """Check if the connection or channel has been closed.
+
+            Unlike check_for_errors, this does not raise returned messages, as
+            they should not interrupt an acknowledgement or a pending response.
+
+        :raises AMQPChannelError: Raises if the channel has been closed.
+        :raises AMQPConnectionError: Raises if the connection has been closed.
+
+        :return:
+        """
         try:
             self._connection.check_for_errors()
         except AMQPConnectionError:
             self.set_state(self.CLOSED)
             raise
 
-        self.check_for_exceptions()
-
         if self.is_closed:
+            self.check_for_exceptions()
             raise AMQPChannelError('channel closed')
 
     def check_for_exceptions(self) -> None:
@@ -322,10 +336,10 @@ class Channel(BaseChannel):
         :return:
         """
         if self.exceptions:
-            exception = self.exceptions[0]
             if self.is_open:
-                self.exceptions.pop(0)
-            raise exception
+                raise self.exceptions.pop(0)
+            # The last exception is the reason why the channel was closed.
+            raise self.exceptions[-1]
 
     def confirm_deliveries(self) -> dict[str, Any]:
         """Set the channel to confirm that each message has been
@@ -339,7 +353,9 @@ class Channel(BaseChannel):
         """
         self._confirming_deliveries = True
         confirm_frame = commands.Confirm.Select()
-        return self.rpc_request(confirm_frame)
+        result = self.rpc_request(confirm_frame, connection_adapter=self)
+        self.check_for_exceptions()
+        return result
 
     @property
     def confirming_deliveries(self) -> bool:
@@ -355,6 +371,12 @@ class Channel(BaseChannel):
         :param pamqp.Frame frame_in: Amqp frame.
         :return:
         """
+        if frame_in.name not in ('ContentHeader', 'ContentBody'):
+            # Content frames belong to the method frame that came before them.
+            self._skip_content = frame_in.name == 'Basic.Return'
+        elif self._skip_content:
+            return
+
         if self.rpc.on_frame(frame_in):
             return
 
@@ -367,7 +389,7 @@ class Channel(BaseChannel):
         elif frame_in.name == 'Basic.ConsumeOk':
             self.add_consumer_tag(frame_in['consumer_tag'])
         elif frame_in.name == 'Basic.Return':
-            self._basic_return(frame_in)
+            self.exceptions.append(self._basic_return(frame_in))
         elif frame_in.name == 'Channel.Close':
             self._close_channel(frame_in)
         elif frame_in.name == 'Channel.Flow':
@@ -430,6 +452,9 @@ class Channel(BaseChannel):
         :rtype: dict
         """
         with self.rpc.lock:
+            self.check_if_closed()
+            if not connection_adapter:
+                self.check_for_exceptions()
             uuid = self.rpc.register_request(frame_out.valid_responses)
             self._connection.write_frame(self.channel_id, frame_out)
             return self.rpc.get_request(
@@ -483,7 +508,7 @@ class Channel(BaseChannel):
 
         :return:
         """
-        self.check_for_errors()
+        self.check_if_closed()
         self._connection.write_frame(self.channel_id, frame_out)
 
     def write_frames(self, frames_out: list[Frame]) -> None:
@@ -509,12 +534,13 @@ class Channel(BaseChannel):
         )
         self.remove_consumer_tag(frame_in.consumer_tag)
 
-    def _basic_return(self, frame_in: Any) -> None:
-        """Handle a Basic Return Frame and treat it as an error.
+    @staticmethod
+    def _basic_return(frame_in: Any) -> AMQPMessageError:
+        """Create an error from a Basic Return Frame.
 
         :param specification.Basic.Return frame_in: Amqp frame.
 
-        :return:
+        :rtype: AMQPMessageError
         """
         reply_text = try_utf8_decode(frame_in.reply_text)
         message = (
@@ -526,9 +552,7 @@ class Channel(BaseChannel):
                 frame_in.exchange
             )
         )
-        exception = AMQPMessageError(message,
-                                     reply_code=frame_in.reply_code)
-        self.exceptions.append(exception)
+        return AMQPMessageError(message, reply_code=frame_in.reply_code)
 
     def _build_message(
         self, auto_decode: bool, message_impl: type[BaseMessage],
@@ -543,6 +567,8 @@ class Channel(BaseChannel):
         inbound = self._inbound
         if inbound is None or len(inbound) < 2:
             return None
+        # Raise any returned message now, and not while handling this delivery.
+        self.check_for_exceptions()
         try:
             headers = self._build_message_headers()
             if not headers:
@@ -596,7 +622,7 @@ class Channel(BaseChannel):
         while body_len < body_size:
             inbound = self._inbound
             if not inbound:
-                self.check_for_errors()
+                self.check_if_closed()
                 time.sleep(IDLE_WAIT)
                 continue
             body_piece: Any = inbound.popleft()
