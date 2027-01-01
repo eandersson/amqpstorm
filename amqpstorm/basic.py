@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from amqpstorm.channel import Channel
 
 LOGGER = logging.getLogger(__name__)
+FRAME_MIN_SIZE = 4096  # Smallest frame size every peer has to accept.
+FRAME_OVERHEAD = 8  # Frame header (7 bytes) and frame end (1 byte).
 
 
 class Basic(Handler):
@@ -502,9 +504,10 @@ class Basic(Handler):
         :rtype: collections.Iterable
         """
         body_len = len(body)
-        max_frame_size = self._max_frame_size
-        for start_frame in range(0, body_len, max_frame_size):
-            end_frame = min(start_frame + max_frame_size, body_len)
+        max_frame_size = max(self._max_frame_size, FRAME_MIN_SIZE)
+        max_body_size = max_frame_size - FRAME_OVERHEAD
+        for start_frame in range(0, body_len, max_body_size):
+            end_frame = min(start_frame + max_body_size, body_len)
             yield pamqp_body.ContentBody(body[start_frame:end_frame])
 
     def _get_content_body(self, message_uuid: str, body_size: int) -> bytes:

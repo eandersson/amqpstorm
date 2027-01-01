@@ -4,6 +4,7 @@ import string
 
 from unittest import mock
 from pamqp import commands
+from pamqp import frame as pamqp_frame
 from pamqp.body import ContentBody
 from pamqp.header import ContentHeader
 
@@ -251,6 +252,27 @@ class BasicTests(TestFramework):
                 result_body += frame.value
 
             self.assertEqual(result_body, message)
+
+    def test_basic_content_body_fits_in_negotiated_frame_size(self):
+        """The frame size includes the frame header and frame end."""
+        basic = Basic(None, 4096)
+        message = b'x' * 10000
+
+        frames = list(basic._create_content_body(message))
+
+        self.assertEqual(b''.join(frame.value for frame in frames), message)
+        self.assertEqual(
+            [len(pamqp_frame.marshal(frame, 1)) for frame in frames],
+            [4096, 4096, 10000 - 2 * 4088 + 8]
+        )
+
+    def test_basic_content_body_with_invalid_negotiated_frame_size(self):
+        for frame_size in (1, 8, 9):
+            basic = Basic(None, frame_size)
+
+            frames = list(basic._create_content_body(b'x' * 100))
+
+            self.assertEqual([len(frame.value) for frame in frames], [100])
 
     def test_basic_create_content_body_long_string(self):
         basic = Basic(None)
